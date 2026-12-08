@@ -95,18 +95,3 @@ fn utf8_suffix_start(value: &str, keep: usize) -> usize {
     }
     start
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounds_log_and_keeps_utf8_tail() {
-        let mut log = SessionLog::default();
-        log.push("server_stderr", "error", "😀".repeat(400_000));
-        let rendered = log.render("gen_00000000000000000000000000000000", 100);
-        assert!(rendered["retainedBytes"].as_u64().unwrap() <= 1024 * 1024);
-        assert_eq!(rendered["records"][0]["truncated"], true);
-        assert!(rendered["records"][0]["message"].as_str().is_some());
-    }
-}

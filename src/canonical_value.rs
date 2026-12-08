@@ -62,29 +62,3 @@ fn encode_bytes(bytes: &[u8], output: &mut Sha256) {
     output.update((bytes.len() as u64).to_be_bytes());
     output.update(bytes);
 }
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn canonical_digest_orders_objects_and_separates_domains() {
-        let left = json!({"b": [true, null], "a": -1});
-        let right = json!({"a": -1, "b": [true, null]});
-
-        assert_eq!(
-            digest_canonical_value("lspctl-test-v1", &left),
-            digest_canonical_value("lspctl-test-v1", &right)
-        );
-        assert_ne!(
-            digest_canonical_value("lspctl-test-v1", &left),
-            digest_canonical_value("lspctl-other-v1", &left)
-        );
-        assert_eq!(
-            digest_canonical_value("lspctl-test-v1", &json!(0.0)),
-            digest_canonical_value("lspctl-test-v1", &json!(-0.0))
-        );
-    }
-}

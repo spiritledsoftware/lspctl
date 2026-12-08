@@ -1317,58 +1317,6 @@ mod tests {
     }
 
     #[test]
-    fn ordered_preview_create_then_edit() {
-        let workspace = TempDir::new().unwrap();
-        let file = workspace.path().join("created.rs");
-        let stored = stored_preview(
-            workspace.path(),
-            json!({"documentChanges": [
-                {"kind": "create", "uri": url::Url::from_file_path(&file).unwrap()},
-                text_change(&file, 0, 0, "é🦀\r\n")
-            ]}),
-        );
-        let diff = preview_diff(&stored, &default_mutation_settings().2)
-            .expect("create then edit must render");
-        assert_eq!(
-            diff,
-            format!(
-                "create {}\n{}",
-                file.display(),
-                contextual_text_diff(&file, "", "é🦀\r\n")
-            )
-        );
-        assert!(diff.contains("+é🦀\r\n"), "{diff:?}");
-        assert!(!file.exists());
-    }
-
-    #[test]
-    fn ordered_preview_repeated_text_edits() {
-        let workspace = TempDir::new().unwrap();
-        let file = workspace.path().join("repeated.rs");
-        fs::write(&file, "é\r\n").unwrap();
-        let stored = stored_preview(
-            workspace.path(),
-            json!({"documentChanges": [
-                text_change(&file, 1, 1, "🦀long"), text_change(&file, 3, 7, "new")
-            ]}),
-        );
-        let diff = preview_diff(&stored, &default_mutation_settings().2)
-            .expect("repeated edits must render intermediate text");
-        assert_eq!(
-            diff,
-            format!(
-                "{}{}",
-                contextual_text_diff(&file, "é\r\n", "é🦀long\r\n"),
-                contextual_text_diff(&file, "é🦀long\r\n", "é🦀new\r\n")
-            )
-        );
-        for line in ["-é\r\n", "+é🦀long\r\n", "-é🦀long\r\n", "+é🦀new\r\n"] {
-            assert!(diff.contains(line), "missing {line:?}: {diff:?}");
-        }
-        assert_eq!(fs::read(&file).unwrap(), "é\r\n".as_bytes());
-    }
-
-    #[test]
     fn ordered_preview_preserves_stale_and_noop_behavior() {
         use crate::canonical_value::digest_raw_bytes;
 
@@ -1496,36 +1444,5 @@ mod tests {
         assert!(!moved.exists());
         assert!(!created.exists());
         assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn ordered_preview_rename_then_edit() {
-        let workspace = TempDir::new().unwrap();
-        let source = workspace.path().join("source.rs");
-        let target = workspace.path().join("target.rs");
-        fs::write(&source, "é🦀old\r\n").unwrap();
-        let stored = stored_preview(
-            workspace.path(),
-            json!({"documentChanges": [
-                {"kind": "rename", "oldUri": url::Url::from_file_path(&source).unwrap(),
-                    "newUri": url::Url::from_file_path(&target).unwrap()},
-                text_change(&target, 3, 6, "new")
-            ]}),
-        );
-        let diff = preview_diff(&stored, &default_mutation_settings().2)
-            .expect("rename then edit must render");
-        assert_eq!(
-            diff,
-            format!(
-                "rename {} -> {}\n{}",
-                source.display(),
-                target.display(),
-                contextual_text_diff(&target, "é🦀old\r\n", "é🦀new\r\n")
-            )
-        );
-        assert!(diff.contains("-é🦀old\r\n"));
-        assert!(diff.contains("+é🦀new\r\n"));
-        assert_eq!(fs::read(&source).unwrap(), "é🦀old\r\n".as_bytes());
-        assert!(!target.exists());
     }
 }

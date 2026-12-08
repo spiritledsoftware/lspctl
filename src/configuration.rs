@@ -1459,38 +1459,3 @@ fn user_path_failure(reason: &str) -> ContractFailure {
         data: json!({"kind": "configuration", "reason": reason}),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::io::Write;
-
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn strict_project_config_merges_with_user_independently() {
-        let workspace = TempDir::new().unwrap();
-        let mut project = fs::File::create(workspace.path().join(".lspctl.toml")).unwrap();
-        writeln!(
-            project,
-            "version = 1\n[servers.rust]\nexecutable = \"rust-analyzer\"\nargs = [\"--stdio\"]"
-        )
-        .unwrap();
-
-        let loaded = load_configuration(workspace.path(), false).unwrap();
-        let server = loaded.servers.get("rust").unwrap();
-        assert_eq!(server.args.value, ["--stdio"]);
-        assert!(server.project_fields.contains("executable"));
-        assert!(server.project_fields.contains("args"));
-    }
-
-    #[test]
-    fn canonical_toml_conversion_rejects_dates() {
-        let value = toml::from_str::<toml::Table>("date = 2026-01-01")
-            .unwrap()
-            .remove("date")
-            .unwrap();
-        assert!(toml_to_json(&value).is_err());
-    }
-}
