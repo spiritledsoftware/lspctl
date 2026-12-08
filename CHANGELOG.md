@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.3](https://github.com/spiritledsoftware/lspctl/compare/v0.1.2...v0.1.3) (2026-12-08)
+
+
+### Bug Fixes
+
+* **release:** derive skillVersion from CARGO_PKG_VERSION and sync catalog binaryVersion ([#87](https://github.com/spiritledsoftware/lspctl/issues/87)) ([07c98da](https://github.com/spiritledsoftware/lspctl/commit/07c98da7120d36956056340c8d52243062f06c68))
+
+
+### Documentation
+
+* add brand identity assets and v0.1.2 launch plan ([99b69a3](https://github.com/spiritledsoftware/lspctl/commit/99b69a3229780a4c09158c276e8c7eca30231459))
+
 ## [0.1.2](https://github.com/spiritledsoftware/lspctl/compare/v0.1.1...v0.1.2) (2026-09-08)
 
 Full release notes: [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md).
