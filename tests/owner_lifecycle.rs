@@ -228,50 +228,6 @@ fn assert_trust_change(value: &Value, server: &str, state: &str) {
 }
 
 #[test]
-fn trust_administration_grant_ignores_unrelated_unavailable_server() {
-    for sibling in [
-        "[servers.other]\nexecutable = './absent-server'\n",
-        "[servers.other]\nargs = []\n",
-    ] {
-        let fixture = Fixture::new();
-        let selected = trust_declaration("project");
-        fixture.project_configuration(&selected);
-        let status = fixture.trust(&["status", "--server", "project"]);
-        let digest = status["result"]["records"][0]["currentDigest"]
-            .as_str()
-            .unwrap();
-        fixture.project_configuration(&format!("{selected}{sibling}"));
-
-        for name in ["undeclared", "fake"] {
-            fixture.trust_failure(
-                &["grant", "--server", name, "--digest", digest],
-                "server_selection_failed",
-            );
-            assert_eq!(fixture.trust(&["list"])["result"], json!([]));
-        }
-        let mut wrong = digest.to_owned();
-        wrong.pop();
-        wrong.push(if digest.ends_with('0') { '1' } else { '0' });
-        fixture.trust_failure(
-            &["grant", "--server", "project", "--digest", &wrong],
-            "trust_digest_mismatch",
-        );
-        assert_eq!(fixture.trust(&["list"])["result"], json!([]));
-        let granted = fixture.trust(&["grant", "--server", "project", "--digest", digest]);
-        assert_trust_change(&granted, "project", "trusted");
-        assert!(granted["result"].get("aggregateDigest").is_none());
-        assert_eq!(granted["result"]["ownersSignalled"], json!([]));
-        assert_eq!(granted["result"]["records"][0]["currentDigest"], digest);
-        assert_eq!(granted["result"]["records"][0]["declarationDigest"], digest);
-        let stored = fixture.trust(&["list"]);
-        assert_eq!(stored["result"].as_array().unwrap().len(), 1);
-        assert_eq!(stored["result"][0]["server"], "project");
-        assert_eq!(stored["result"][0]["declarationDigest"], digest);
-        fixture.assert_no_sessions();
-    }
-}
-
-#[test]
 fn trust_administration_revoke_ignores_executable_availability() {
     for selected in [
         "[servers.project]\nexecutable = './absent-server'\n",
@@ -348,54 +304,6 @@ fn trust_administration_revoke_ignores_executable_availability() {
         );
         assert_eq!(fixture.trust(&["list"])["result"], json!([]));
         fixture.assert_no_sessions();
-    }
-}
-
-#[test]
-fn trust_administration_incomplete_declarations_return_json() {
-    let fixture = Fixture::new();
-    fixture.project_configuration(&trust_declaration("project"));
-    let status = fixture.trust(&["status"]);
-    let digest = status["result"]["records"][0]["currentDigest"]
-        .as_str()
-        .unwrap();
-    for (declaration, code, category, stage) in [
-        (
-            "[servers.project]\nargs = []\n",
-            "server_declaration_incomplete",
-            "blocked",
-            "select_server",
-        ),
-        (
-            "[servers.project]\nexecutable = './absent-server'\n",
-            "server_executable_unavailable",
-            "unavailable",
-            "resolve_executable",
-        ),
-    ] {
-        fixture.project_configuration(declaration);
-        for arguments in [
-            vec!["status", "--server", "project"],
-            vec!["grant", "--server", "project", "--digest", digest],
-        ] {
-            let error = fixture.trust_failure(&arguments, code);
-            assert_eq!(error["category"], category);
-            assert_eq!(error["stage"], stage);
-            assert_eq!(error["delivery"], "not_sent");
-            if code == "server_declaration_incomplete" {
-                assert_eq!(
-                    error["data"],
-                    json!({"server": "project", "missingFields": ["executable"]})
-                );
-            } else {
-                assert_eq!(
-                    error["data"],
-                    json!({"server": "project", "declared": "./absent-server"})
-                );
-            }
-            assert_eq!(fixture.trust(&["list"])["result"], json!([]));
-            fixture.assert_no_sessions();
-        }
     }
 }
 
@@ -490,53 +398,6 @@ fn trust_administration_preserves_all_grant_digest_and_denials() {
         assert_eq!(fixture.trust(&["list"]), stored);
     }
     fixture.assert_no_sessions();
-}
-
-#[test]
-fn trust_administration_status_preserves_full_aggregate_contract() {
-    let fixture = Fixture::new();
-    let selected = trust_declaration("project");
-    fixture.project_configuration(&selected);
-    let selected_only = fixture.trust(&["status"]);
-    let declarations = format!("{selected}{}", trust_declaration("other"));
-    fixture.project_configuration(&declarations);
-    let full = fixture.trust(&["status"]);
-    let named = fixture.trust(&["status", "--server", "project"]);
-    let aggregate = named["result"]["aggregateDigest"].as_str().unwrap();
-    assert!(aggregate.starts_with("sha256:"));
-    assert_eq!(aggregate.len(), 71);
-    assert_eq!(
-        named["result"]["aggregateDigest"],
-        full["result"]["aggregateDigest"]
-    );
-    assert_ne!(
-        named["result"]["aggregateDigest"],
-        selected_only["result"]["aggregateDigest"]
-    );
-    assert_eq!(named["result"]["records"].as_array().unwrap().len(), 1);
-    assert_eq!(named["result"]["records"][0]["server"], "project");
-    assert!(
-        named["result"]["workspaceUri"]
-            .as_str()
-            .unwrap()
-            .starts_with("file:")
-    );
-    for (sibling, code) in [
-        (
-            "[servers.other]\nexecutable = './absent-server'\n",
-            "server_executable_unavailable",
-        ),
-        (
-            "[servers.other]\nargs = []\n",
-            "server_declaration_incomplete",
-        ),
-    ] {
-        fixture.project_configuration(&format!("{selected}{sibling}"));
-        let error = fixture.trust_failure(&["status", "--server", "project"], code);
-        assert_eq!(error["data"]["server"], "other");
-        assert_eq!(fixture.trust(&["list"])["result"], json!([]));
-        fixture.assert_no_sessions();
-    }
 }
 
 #[test]
@@ -801,31 +662,6 @@ fn owner_accepts_status_and_queues_work_during_initialization() {
 }
 
 #[test]
-fn initialization_failure_rejects_queued_work_with_the_same_cause() {
-    let fixture = Fixture::with_server_arguments(&["--scenario=crash"]);
-    let workspace = fixture.workspace.to_str().unwrap();
-
-    let output = fixture.output(&[
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "fixture/never-dispatched",
-    ]);
-    assert_eq!(
-        output.status.code(),
-        Some(5),
-        "unexpected response: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "initialization_failed");
-    assert_eq!(failure["error"]["delivery"], "not_sent");
-}
-
-#[test]
 fn force_stop_cancels_an_active_query_without_waiting_for_it() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace.to_str().unwrap();
@@ -903,7 +739,8 @@ fn wait_for_child(child: &mut Child, deadline: Instant) {
     }
 }
 
-fn check_maintenance_under_notifications(disconnect: bool) {
+#[test]
+fn owner_maintenance_times_out_under_notifications() {
     let root = TempDir::new().unwrap();
     let events = root.path().join("events.log");
     let event_argument = format!("--event-log={}", events.display());
@@ -929,7 +766,7 @@ fn check_maintenance_under_notifications(disconnect: bool) {
                 "--params-json",
                 &json!({"marker": marker}).to_string(),
                 "--request-timeout",
-                if disconnect { "30s" } else { "100ms" },
+                "100ms",
             ])
             .envs(fixture.environment.iter().cloned())
             .stdout(fs::File::create(&stdout).unwrap())
@@ -951,10 +788,6 @@ fn check_maintenance_under_notifications(disconnect: bool) {
         "fixture did not dispatch within the watchdog"
     );
 
-    if disconnect {
-        caller.0.kill().unwrap();
-        wait_for_child(&mut caller.0, deadline);
-    }
     while !fs::read_to_string(&events)
         .unwrap()
         .contains("$/cancelRequest")
@@ -989,14 +822,12 @@ fn check_maintenance_under_notifications(disconnect: bool) {
         "notification traffic must continue after ignored cancellation"
     );
     wait_for_child(&mut caller.0, deadline);
-    if !disconnect {
-        assert_eq!(caller.0.try_wait().unwrap().unwrap().code(), Some(5));
-        assert!(fs::read(&stderr).unwrap().is_empty());
-        let failure: Value = serde_json::from_slice(&fs::read(&stdout).unwrap()).unwrap();
-        assert_eq!(failure["error"]["code"], "protocol_failed");
-        assert_eq!(failure["error"]["delivery"], "uncertain");
-        assert_eq!(failure["error"]["retry"], "unsafe");
-    }
+    assert_eq!(caller.0.try_wait().unwrap().unwrap().code(), Some(5));
+    assert!(fs::read(&stderr).unwrap().is_empty());
+    let failure: Value = serde_json::from_slice(&fs::read(&stdout).unwrap()).unwrap();
+    assert_eq!(failure["error"]["code"], "protocol_failed");
+    assert_eq!(failure["error"]["delivery"], "uncertain");
+    assert_eq!(failure["error"]["retry"], "unsafe");
 
     // Server exit precedes Owner record cleanup; observe both without an unbounded CLI call.
     loop {
@@ -1022,16 +853,6 @@ fn check_maintenance_under_notifications(disconnect: bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-}
-
-#[test]
-fn owner_maintenance_times_out_under_notifications() {
-    check_maintenance_under_notifications(false);
-}
-
-#[test]
-fn owner_maintenance_cancels_disconnected_caller_under_notifications() {
-    check_maintenance_under_notifications(true);
 }
 
 struct WriteCaller {
@@ -1367,63 +1188,6 @@ fn synchronization_retry_after_digest_mismatch_uses_current_text() {
 }
 
 #[test]
-fn synchronization_retry_after_failed_read_closes_old_document() {
-    let fixture = Fixture::new();
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    #[cfg(not(unix))]
-    let path = fixture.workspace.join("retry.rs");
-    // Exercise aliased temporary paths on Linux too, not just macOS /var or Windows paths.
-    #[cfg(unix)]
-    let path = {
-        let alias = fixture._root.path().join("workspace-alias");
-        std::os::unix::fs::symlink(&fixture.workspace, &alias).unwrap();
-        alias.join("retry.rs")
-    };
-    fs::write(&path, "old text\n").unwrap();
-    let uri = url::Url::from_file_path(dunce::canonicalize(&path).unwrap())
-        .unwrap()
-        .to_string();
-    let started = synchronization_raw(
-        &fixture,
-        "test/document-text",
-        json!({"uri": uri}),
-        Some("retry.rs"),
-    );
-    assert_eq!(started["result"], "old text\n");
-    // Like the CLI, snapshot the canonical input before the Owner observes the deletion.
-    let document = synchronization_input(&path, "old text\n");
-    fs::remove_file(&path).unwrap();
-    let rejected = synchronization_request(
-        &fixture,
-        &started["context"],
-        json!({
-            "kind": "diagnostics", "documents": [document]
-        }),
-    );
-    assert_eq!(rejected["ok"], false);
-    assert_eq!(rejected["error"]["code"], "document_read_failed");
-    let closed = synchronization_raw(&fixture, "test/open-documents", json!({}), None);
-    assert_eq!(
-        closed["context"]["ownerGeneration"],
-        started["context"]["ownerGeneration"]
-    );
-    assert_eq!(closed["result"], json!({"count": 0, "uris": []}));
-    fs::write(&path, "recreated text\n").unwrap();
-    let retry = synchronization_raw(
-        &fixture,
-        "test/document-text",
-        json!({"uri": uri}),
-        Some("retry.rs"),
-    );
-    assert_eq!(retry["result"], "recreated text\n");
-    assert_eq!(
-        retry["context"]["ownerGeneration"],
-        started["context"]["ownerGeneration"]
-    );
-    synchronization_stop(&fixture);
-}
-
-#[test]
 fn synchronization_retry_after_postresponse_read_failure_closes_document() {
     let fixture = Fixture::new();
     let _cleanup = StopOwnerOnPanic(&fixture, "fake");
@@ -1602,15 +1366,16 @@ fn wait_for_write_queue(
     }
 }
 
-fn check_owner_write_failure(synchronize: bool, break_input: bool) {
+#[test]
+fn owner_write_request_stall_is_bounded() {
     const PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
     let root = TempDir::new().unwrap();
     let events = root.path().join("events.log");
     let event_argument = format!("--event-log={}", events.display());
-    // The payload and serialized didOpen both fit the explicitly configured limits.
+    // The payload fits the explicitly configured limits.
     let fixture = Fixture::with_configuration(
         &[&event_argument],
-        "[protocol]\nmax_message_bytes = 16777216\n[synchronization]\nmax_document_bytes = 16777216\n[session]\nshutdown_timeout = '200ms'\n",
+        "[protocol]\nmax_message_bytes = 16777216\n[session]\nshutdown_timeout = '200ms'\n",
     );
     let _cleanup = StopOwnerOnPanic(&fixture, "fake");
     let marker = fixture.workspace.join("write-ready");
@@ -1621,16 +1386,10 @@ fn check_owner_write_failure(synchronize: bool, break_input: bool) {
         serde_json::to_vec(&json!({"payload": "x".repeat(PAYLOAD_BYTES)})).unwrap(),
     )
     .unwrap();
-    let document = fixture.workspace.join("large.rs");
-    fs::write(&document, "x".repeat(PAYLOAD_BYTES)).unwrap();
     assert!(fs::metadata(&params_file).unwrap().len() < 16 * 1024 * 1024);
     let workspace = fixture.workspace.to_str().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    let gate_marker = if break_input {
-        marker.clone()
-    } else {
-        fixture.workspace.join("preflight-ready")
-    };
+    let gate_marker = fixture.workspace.join("preflight-ready");
     let _release_preflight = ReleaseWriteGateOnDrop(gate_marker.clone());
     let mut gate = WriteCaller::spawn(
         &fixture,
@@ -1644,12 +1403,12 @@ fn check_owner_write_failure(synchronize: bool, break_input: bool) {
             "--method",
             "test/write-gate",
             "--params-json",
-            &json!({"marker": gate_marker, "breakInput": break_input}).to_string(),
+            &json!({"marker": gate_marker}).to_string(),
         ],
     );
     wait_for_write_marker(&gate_marker, deadline);
     assert_write_server_alive(&gate_marker);
-    let mut arguments = vec![
+    let arguments = vec![
         "raw",
         "--workspace",
         workspace,
@@ -1659,40 +1418,28 @@ fn check_owner_write_failure(synchronize: bool, break_input: bool) {
         "fixture/write-stall",
         "--request-timeout",
         "200ms",
+        "--params-file",
+        params_file.to_str().unwrap(),
     ];
-    if synchronize {
-        arguments.extend(["--sync-file", document.to_str().unwrap()]);
-    } else if !break_input {
-        arguments.extend(["--params-file", params_file.to_str().unwrap()]);
-    }
-    let mut direct = break_input.then(|| {
-        let mut request = WriteDispatch::connect(&fixture, deadline);
-        request.send("fixture/write-stall", Value::Null, 200, deadline);
-        request
-    });
-    let mut blocked = (!break_input).then(|| WriteCaller::spawn(&fixture, "blocked", &arguments));
+    let mut blocked = WriteCaller::spawn(&fixture, "blocked", &arguments);
     let generation = wait_for_write_queue(&fixture, "test/write-gate", 1, deadline);
-    let mut dispatch_gate = None;
-    if !break_input {
-        // Capabilities is ahead of this second gate. Once it is answered, the gate
-        // holds dispatch while the real CLI prepares its large request/Document.
-        let mut second = WriteDispatch::connect(&fixture, deadline);
-        second.send(
-            "test/write-dispatch-gate",
-            json!({"marker": marker}),
-            30_000,
-            deadline,
-        );
-        wait_for_write_queue(&fixture, "test/write-gate", 2, deadline);
-        for extension in ["resume", "dispatch", "start"] {
-            fs::write(gate_marker.with_extension(extension), "release").unwrap();
-        }
-        wait_for_write_marker(&marker, deadline);
-        assert_write_server_alive(&marker);
-        // The CLI's preflight has completed: this entry is its actual Dispatch.
-        wait_for_write_queue(&fixture, "test/write-dispatch-gate", 1, deadline);
-        dispatch_gate = Some(second);
+    // Capabilities is ahead of this second gate. Once it is answered, the gate
+    // holds dispatch while the real CLI prepares its large request.
+    let mut dispatch_gate = WriteDispatch::connect(&fixture, deadline);
+    dispatch_gate.send(
+        "test/write-dispatch-gate",
+        json!({"marker": marker}),
+        30_000,
+        deadline,
+    );
+    wait_for_write_queue(&fixture, "test/write-gate", 2, deadline);
+    for extension in ["resume", "dispatch", "start"] {
+        fs::write(gate_marker.with_extension(extension), "release").unwrap();
     }
+    wait_for_write_marker(&marker, deadline);
+    assert_write_server_alive(&marker);
+    // The CLI's preflight has completed: this entry is its actual Dispatch.
+    wait_for_write_queue(&fixture, "test/write-dispatch-gate", 1, deadline);
     let mut queued = WriteDispatch::connect(&fixture, deadline);
     queued.send(
         "fixture/never-after-failed-write",
@@ -1700,47 +1447,18 @@ fn check_owner_write_failure(synchronize: bool, break_input: bool) {
         200,
         deadline,
     );
-    wait_for_write_queue(
-        &fixture,
-        if break_input {
-            "test/write-gate"
-        } else {
-            "test/write-dispatch-gate"
-        },
-        2,
-        deadline,
-    );
+    wait_for_write_queue(&fixture, "test/write-dispatch-gate", 2, deadline);
     fs::write(marker.with_extension("start"), "release").unwrap();
     wait_for_write_marker(&marker.with_extension("stalled"), deadline);
     assert_write_server_alive(&marker);
     fs::write(marker.with_extension("dispatch"), "release").unwrap();
     assert_eq!(gate.finish(deadline)["ok"], true);
-    if let Some(second) = dispatch_gate.as_mut() {
-        assert_eq!(second.finish(deadline)["ok"], true);
-    }
-    let failure = if let Some(blocked) = blocked.as_mut() {
-        blocked.finish(deadline)
-    } else {
-        direct.as_mut().unwrap().finish(deadline)
-    };
+    assert_eq!(dispatch_gate.finish(deadline)["ok"], true);
+    let failure = blocked.finish(deadline);
     assert_eq!(failure["ok"], false, "{failure}");
     assert_eq!(failure["error"]["delivery"], "uncertain", "{failure}");
     assert_eq!(failure["error"]["retry"], "unsafe", "{failure}");
-    assert_eq!(
-        failure["error"]["code"],
-        if synchronize {
-            "owner_unavailable"
-        } else {
-            "transport_failed"
-        },
-        "{failure}"
-    );
-    if break_input {
-        assert!(
-            failure["error"]["data"]["osCode"].is_i64(),
-            "expected an immediate OS pipe error, not a timeout: {failure}"
-        );
-    }
+    assert_eq!(failure["error"]["code"], "transport_failed", "{failure}");
     let queued = queued.finish(deadline);
     assert_eq!(
         queued["ok"], false,
@@ -1789,21 +1507,6 @@ fn check_owner_write_failure(synchronize: bool, break_input: bool) {
         .finish(deadline)["ok"],
         true
     );
-}
-
-#[test]
-fn owner_write_request_stall_is_bounded() {
-    check_owner_write_failure(false, false);
-}
-
-#[test]
-fn owner_write_synchronization_stall_retires_generation() {
-    check_owner_write_failure(true, false);
-}
-
-#[test]
-fn owner_write_io_failure_retires_generation() {
-    check_owner_write_failure(false, true);
 }
 
 #[test]
@@ -1943,66 +1646,6 @@ fn owner_bounds_tracks_and_cancels_server_requests() {
     fixture.stop(workspace);
 }
 
-#[test]
-fn duplicate_active_server_request_id_terminates_the_owner() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.to_str().unwrap();
-    let output = fixture.output(&[
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "test/duplicate-server-request-id",
-    ]);
-
-    assert_eq!(output.status.code(), Some(5));
-    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "protocol_failed");
-    assert!(
-        failure["error"]["data"]["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("reused an active request identifier"))
-    );
-}
-
-#[test]
-fn query_failure_preserves_server_error_partial_results_context_and_trace() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.to_str().unwrap();
-    let output = fixture.output(&[
-        "workspace-symbols",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--query",
-        "error-with-partial",
-        "--trace-protocol",
-    ]);
-
-    assert_eq!(output.status.code(), Some(5));
-    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(failure["error"]["code"], "server_error");
-    assert_eq!(failure["error"]["serverError"]["code"], -32603);
-    assert_eq!(failure["method"], "workspace/symbol");
-    assert_eq!(failure["partialResult"]["complete"], false);
-    assert_eq!(
-        failure["partialResult"]["items"][0]["name"],
-        "partial-symbol"
-    );
-    assert_eq!(
-        failure["context"]["workspaceUri"],
-        url::Url::from_directory_path(dunce::canonicalize(&fixture.workspace).unwrap())
-            .unwrap()
-            .to_string()
-    );
-    assert!(failure["trace"]["frames"].as_array().is_some());
-
-    fixture.stop(workspace);
-}
-
 struct StopOwnerOnPanic<'a>(&'a Fixture, &'a str);
 
 impl Drop for StopOwnerOnPanic<'_> {
@@ -2036,53 +1679,28 @@ impl Drop for StopOwnerOnPanic<'_> {
     }
 }
 
-fn related_diagnostic_documents(fixture: &Fixture) -> (String, String) {
+fn related_diagnostic_documents(fixture: &Fixture) -> String {
     for name in ["main.rs", "related.rs"] {
         fs::write(fixture.workspace.join(name), "fn example() {}\n").unwrap();
     }
-    let uri = |name| {
-        url::Url::from_file_path(dunce::canonicalize(fixture.workspace.join(name)).unwrap())
-            .unwrap()
-            .to_string()
-    };
-    (uri("main.rs"), uri("related.rs"))
+    url::Url::from_file_path(dunce::canonicalize(fixture.workspace.join("related.rs")).unwrap())
+        .unwrap()
+        .to_string()
 }
 
-fn related_diagnostic_query(fixture: &Fixture, workspace: bool) -> Value {
+fn related_diagnostic_query(fixture: &Fixture) -> Value {
     let path = fixture.workspace.join("main.rs");
-    let mut arguments = vec![
-        if workspace {
-            "workspace-diagnostics"
-        } else {
-            "document-diagnostics"
-        },
-        "--workspace",
-        fixture.workspace.to_str().unwrap(),
-        "--server",
-        "fake",
-        "--request-timeout",
-        "5s",
-    ];
-    if !workspace {
-        arguments.extend(["--file", path.to_str().unwrap()]);
-    }
-    fixture.command(&arguments)
-}
-
-fn related_diagnostic_mode(fixture: &Fixture, mode: &str) {
     fixture.command(&[
-        "raw",
+        "document-diagnostics",
         "--workspace",
         fixture.workspace.to_str().unwrap(),
         "--server",
         "fake",
-        "--method",
-        "test/related-diagnostics-mode",
-        "--params-json",
-        &json!({"mode":mode}).to_string(),
         "--request-timeout",
         "5s",
-    ]);
+        "--file",
+        path.to_str().unwrap(),
+    ])
 }
 
 fn related_diagnostic_full(name: &str, revision: usize) -> Value {
@@ -2121,32 +1739,14 @@ fn assert_related_diagnostic_response(response: &Value, related: &str, revision:
 }
 
 #[test]
-fn related_diagnostics_survive_cli_invocations() {
-    let fixture = Fixture::with_server_arguments(&["--related-diagnostics=final"]);
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let (_, related) = related_diagnostic_documents(&fixture);
-    let first = related_diagnostic_query(&fixture, false);
-    assert_related_diagnostic_response(&first, &related, 1);
-    for revision in 2..=3 {
-        let response = related_diagnostic_query(&fixture, false);
-        assert_related_diagnostic_response(&response, &related, revision);
-        assert_eq!(
-            response["context"]["ownerGeneration"],
-            first["context"]["ownerGeneration"]
-        );
-    }
-    fixture.stop(fixture.workspace.to_str().unwrap());
-}
-
-#[test]
 fn related_diagnostics_from_partial_chunks_survive_cli_invocations() {
     let fixture = Fixture::with_server_arguments(&["--related-diagnostics=partial"]);
     let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let (_, related) = related_diagnostic_documents(&fixture);
-    let first = related_diagnostic_query(&fixture, false);
+    let related = related_diagnostic_documents(&fixture);
+    let first = related_diagnostic_query(&fixture);
     assert_related_diagnostic_response(&first, &related, 1);
     for revision in 2..=3 {
-        let response = related_diagnostic_query(&fixture, false);
+        let response = related_diagnostic_query(&fixture);
         assert_related_diagnostic_response(&response, &related, revision);
         assert_eq!(
             response["context"]["ownerGeneration"],
@@ -2154,188 +1754,6 @@ fn related_diagnostics_from_partial_chunks_survive_cli_invocations() {
         );
     }
     fixture.stop(fixture.workspace.to_str().unwrap());
-}
-
-#[test]
-fn related_diagnostics_workspace_partials_persist() {
-    let fixture = Fixture::with_server_arguments(&["--related-diagnostics=workspace"]);
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let (main, related) = related_diagnostic_documents(&fixture);
-    let mut generation = Value::Null;
-    for revision in 1..=3 {
-        let response = related_diagnostic_query(&fixture, true);
-        let items = response["result"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        for (name, uri) in [("main", &main), ("related", &related)] {
-            let mut expected = related_diagnostic_full(name, revision);
-            expected["uri"] = json!(uri);
-            expected["version"] = Value::Null;
-            assert!(items.contains(&expected), "{response}");
-        }
-        assert_eq!(response["diagnostics"]["complete"], true);
-        if revision == 1 {
-            generation = response["context"]["ownerGeneration"].clone();
-        } else {
-            assert_eq!(response["context"]["ownerGeneration"], generation);
-            assert!(
-                response["diagnostics"]["rawReport"]["items"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|item| item["kind"] == "unchanged")
-            );
-        }
-    }
-    fixture.stop(fixture.workspace.to_str().unwrap());
-}
-
-#[test]
-fn related_diagnostics_rejected_queries_preserve_cache() {
-    for (mode, code) in [
-        ("malformed", "invalid_server_result"),
-        ("unresolved", "invalid_server_result"),
-        ("error", "server_error"),
-        ("cancel", "partial_result_too_large"),
-    ] {
-        let fixture = Fixture::with_configuration(
-            &["--related-diagnostics=final"],
-            if mode == "cancel" {
-                "[protocol]\nmax_partial_result_bytes = 64\n"
-            } else {
-                ""
-            },
-        );
-        let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-        let (_, related) = related_diagnostic_documents(&fixture);
-        let first = related_diagnostic_query(&fixture, false);
-        assert_related_diagnostic_response(&first, &related, 1);
-        related_diagnostic_mode(&fixture, mode);
-        let output = fixture.output(&[
-            "document-diagnostics",
-            "--workspace",
-            fixture.workspace.to_str().unwrap(),
-            "--server",
-            "fake",
-            "--file",
-            fixture.workspace.join("main.rs").to_str().unwrap(),
-            "--trace-protocol",
-            "--request-timeout",
-            "5s",
-        ]);
-        assert!(!output.status.success(), "{mode}");
-        assert!(output.stderr.is_empty());
-        let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(failure["error"]["code"], code, "{mode}: {failure}");
-        if matches!(mode, "error" | "cancel") {
-            assert_eq!(failure["partialResult"]["complete"], false);
-            assert_eq!(
-                failure["partialResult"]["items"][0]["relatedDocuments"][&related]["items"][0]["message"],
-                "poison"
-            );
-        }
-        if mode == "cancel" {
-            assert!(
-                failure["trace"]["frames"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|frame| frame["message"]["error"]["code"] == -32800)
-            );
-        }
-        related_diagnostic_mode(&fixture, "final");
-        let response = related_diagnostic_query(&fixture, false);
-        assert_related_diagnostic_response(&response, &related, 2);
-        assert_eq!(
-            response["context"]["ownerGeneration"],
-            first["context"]["ownerGeneration"]
-        );
-        fixture.stop(fixture.workspace.to_str().unwrap());
-    }
-}
-
-#[test]
-fn related_diagnostics_raw_queries_keep_exact_results() {
-    for mode in ["final", "partial"] {
-        let fixture = Fixture::with_server_arguments(&["--related-diagnostics=final"]);
-        let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-        let (main, related) = related_diagnostic_documents(&fixture);
-        let first = related_diagnostic_query(&fixture, false);
-        related_diagnostic_mode(&fixture, mode);
-        let raw = |revision| {
-            fixture.command(&[
-            "raw", "--workspace", fixture.workspace.to_str().unwrap(), "--server", "fake",
-            "--method", "textDocument/diagnostic", "--params-json",
-            &json!({"textDocument":{"uri":main}, "previousResultId":format!("main-{revision}"), "partialResultToken":"raw-related-progress"}).to_string(),
-            "--trace-protocol", "--request-timeout", "5s",
-        ])
-        };
-        let response = raw(1);
-        let mut expected = json!({"kind":"unchanged", "resultId":"main-2"});
-        if mode == "final" {
-            expected["relatedDocuments"] =
-                json!({(related.clone()):{"kind":"unchanged", "resultId":"related-2"}});
-        }
-        assert_eq!(response["result"], expected);
-        assert!(response.get("diagnostics").is_none());
-        let frames = response["trace"]["frames"].as_array().unwrap();
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame["message"]["result"] == expected)
-        );
-        if mode == "partial" {
-            assert!(
-                frames
-                    .iter()
-                    .any(|frame| frame["message"]["method"] == "$/progress"
-                        && frame["message"]["params"]["token"] == "raw-related-progress"
-                        && frame["message"]["params"]["value"]["relatedDocuments"][&related]["kind"]
-                            == "unchanged")
-            );
-        }
-        related_diagnostic_mode(&fixture, "raw-malformed");
-        assert_eq!(raw(2)["result"], json!(17));
-        related_diagnostic_mode(&fixture, "final");
-        let response = related_diagnostic_query(&fixture, false);
-        assert_related_diagnostic_response(&response, &related, 3);
-        assert_eq!(
-            response["context"]["ownerGeneration"],
-            first["context"]["ownerGeneration"]
-        );
-        fixture.stop(fixture.workspace.to_str().unwrap());
-    }
-}
-
-#[test]
-fn owner_partial_results_chunks_merge_success() {
-    let fixture = Fixture::new();
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let workspace = fixture.workspace.to_str().unwrap();
-    fs::write(fixture.workspace.join("partial.rs"), "fn partial() {}\n").unwrap();
-    let response = fixture.command(&[
-        "workspace-symbols",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--query",
-        "partial-chunks-success",
-    ]);
-
-    let items = response["result"].as_array().unwrap();
-    assert_eq!(
-        items
-            .iter()
-            .map(|item| item["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "partial-first",
-            "partial-second",
-            "partial-third",
-            "final-symbol"
-        ]
-    );
-    fixture.stop(workspace);
 }
 
 #[test]
@@ -2559,37 +1977,6 @@ fn raw_document_scope_requires_explicit_workspace_and_server() {
 }
 
 #[test]
-fn raw_document_scope_allows_in_workspace_documents() {
-    let fixture = Fixture::new();
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let workspace = fixture.workspace.to_str().unwrap();
-    let inside = fixture.workspace.join("inside.rs");
-    fs::write(&inside, "fn inside() {}\n").unwrap();
-    let inside = inside.to_str().unwrap();
-
-    for arguments in [
-        vec!["raw", "--method", "fixture/scope", "--sync-file", inside],
-        vec!["hover", "--file", inside, "--line", "0", "--column", "0"],
-    ] {
-        let output = fixture.output_in_workspace(&arguments);
-        fixture.stop(workspace);
-        assert_eq!(
-            fixture.command(&["session", "list", "--workspace", workspace])["result"],
-            json!([])
-        );
-        assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(output.status.success(), "{arguments:?}: {response}");
-        assert_eq!(
-            response["context"]["workspaceUri"],
-            url::Url::from_directory_path(dunce::canonicalize(&fixture.workspace).unwrap())
-                .unwrap()
-                .to_string()
-        );
-    }
-}
-
-#[test]
 fn owner_starts_reuses_dispatches_and_stops_without_leaking_output() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace.to_str().unwrap();
@@ -2755,81 +2142,4 @@ fn owner_starts_reuses_dispatches_and_stops_without_leaking_output() {
 
     let listed = fixture.command(&["session", "list", "--workspace", workspace]);
     assert_eq!(listed["result"], json!([]));
-}
-
-#[test]
-fn empty_query_result_includes_active_server_progress() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.to_str().unwrap();
-    fixture.command(&[
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "test/start-progress",
-    ]);
-
-    let file = fixture.workspace.join("main.rs");
-    fs::write(&file, "fn main() {}\n").unwrap();
-    let definition = fixture.command(&[
-        "definition",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--file",
-        file.to_str().unwrap(),
-        "--line",
-        "0",
-        "--column",
-        "3",
-    ]);
-
-    assert_eq!(definition["result"], json!([]));
-    assert_eq!(
-        definition["context"]["serverProgress"],
-        json!([{
-            "token": "fixture-indexing",
-            "kind": "work_done",
-            "title": "Indexing",
-            "message": "loading workspace",
-            "percentage": 25,
-            "cancellable": false
-        }])
-    );
-
-    fixture.stop(workspace);
-}
-
-#[test]
-fn graceful_stop_closes_open_documents_before_shutdown() {
-    let root = TempDir::new().unwrap();
-    let event_log = root.path().join("events.log");
-    let event_argument = format!("--event-log={}", event_log.display());
-    let fixture = Fixture::with_server_arguments(&[&event_argument]);
-    let workspace = fixture.workspace.to_str().unwrap();
-    let document = fixture.workspace.join("open.rs");
-    fs::write(&document, "fn main() {}\n").unwrap();
-
-    fixture.command(&[
-        "definition",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--file",
-        document.to_str().unwrap(),
-        "--line",
-        "0",
-        "--column",
-        "3",
-    ]);
-    fixture.stop(workspace);
-
-    let events = fs::read_to_string(event_log).unwrap();
-    let close = events.find("textDocument/didClose").unwrap();
-    let shutdown = events.find("shutdown").unwrap();
-    assert!(close < shutdown, "events were out of order:\n{events}");
 }

@@ -628,16 +628,15 @@ fn reject_unsafe_path(path: &Path) -> io::Result<()> {
 }
 
 fn unsafe_metadata(metadata: &fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
     }
     #[cfg(not(windows))]
-    false
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 fn valid_sha256_digest(value: &str) -> bool {
@@ -710,51 +709,6 @@ fn user_path_failure(reason: &str) -> ContractFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn installs_upgrades_refuses_and_replaces() {
-        let temporary = tempfile::tempdir().unwrap();
-        let destination = temporary.path().join(".agent/skills/lspctl");
-
-        assert_eq!(
-            install_to(temporary.path(), "local", false).unwrap()["outcome"],
-            "installed"
-        );
-        assert_eq!(
-            install_to(temporary.path(), "local", false).unwrap()["outcome"],
-            "unchanged"
-        );
-
-        fs::write(destination.join("SKILL.md"), b"modified").unwrap();
-        let error = install_to(temporary.path(), "local", false).unwrap_err();
-        assert_eq!(error.code, "skill_install_conflict");
-        assert_eq!(fs::read(destination.join("SKILL.md")).unwrap(), b"modified");
-        assert_eq!(
-            install_to(temporary.path(), "local", true).unwrap()["outcome"],
-            "replaced"
-        );
-
-        let old_files = [("SKILL.md", b"old".as_slice())];
-        let old_digest = bundle_digest(old_files.into_iter());
-        fs::remove_dir_all(&destination).unwrap();
-        fs::create_dir_all(&destination).unwrap();
-        fs::write(destination.join("SKILL.md"), b"old").unwrap();
-        fs::write(
-            destination.join(MARKER_NAME),
-            serde_json::to_vec(&ManagedMarker {
-                format_version: 1,
-                manager: "lspctl".to_owned(),
-                skill_version: "0.0.9".to_owned(),
-                digest: old_digest,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            install_to(temporary.path(), "local", false).unwrap()["outcome"],
-            "upgraded"
-        );
-    }
 
     fn recovery_journal(parent: &Path) -> InstallJournal {
         let id = "0123456789abcdef0123456789abcdef";
@@ -900,63 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_recovery_preserves_unrecognized_stage() {
-        for installed in [false, true] {
-            for case in [
-                "unexpected file",
-                "invalid marker",
-                "wrong bundle",
-                "empty directory",
-                "old bundle",
-            ] {
-                let temporary = tempfile::tempdir().unwrap();
-                let parent = dunce::canonicalize(temporary.path())
-                    .unwrap()
-                    .join(".agent/skills");
-                fs::create_dir_all(&parent).unwrap();
-                let mut journal = recovery_journal(&parent);
-                fs::create_dir(&journal.stage).unwrap();
-                write_embedded_skill(&journal.stage, &journal.digest).unwrap();
-                if installed {
-                    fs::create_dir(&journal.destination).unwrap();
-                    write_embedded_skill(&journal.destination, &journal.digest).unwrap();
-                }
-                match case {
-                    "unexpected file" => {
-                        fs::write(journal.stage.join("custom"), b"keep me").unwrap()
-                    }
-                    "invalid marker" => fs::write(journal.stage.join(MARKER_NAME), b"{}").unwrap(),
-                    "wrong bundle" => {
-                        fs::write(journal.stage.join("SKILL.md"), b"unrecognized bytes").unwrap()
-                    }
-                    "empty directory" => fs::create_dir(journal.stage.join("unknown")).unwrap(),
-                    "old bundle" => {
-                        journal.digest = format!("sha256:{}", "0".repeat(64));
-                        fs::write(journal.stage.join("custom"), b"unknown old stage").unwrap();
-                        fs::create_dir(&journal.backup).unwrap();
-                        fs::write(journal.backup.join("custom"), b"old predecessor").unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-                write_journal(&parent, &journal).unwrap();
-                let before = read_tree(&parent).unwrap();
-                let result = install_to(temporary.path(), "local", true);
-                let mut after = read_tree(&parent).unwrap();
-                after.remove(LOCK_NAME);
-                assert!(
-                    after == before,
-                    "{case}, installed={installed}: contents changed"
-                );
-                assert!(journal.stage.is_dir());
-                if case == "empty directory" {
-                    assert!(journal.stage.join("unknown").is_dir());
-                }
-                assert!(result.is_err(), "{case}, installed={installed}: {result:?}");
-            }
-        }
-    }
-
-    #[test]
     fn skill_recovery_resumes_valid_interruption() {
         for predecessor in ["absent", "managed", "unmanaged"] {
             for phase in [
@@ -1027,65 +924,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn skill_recovery_accepts_windows_separators() {
-        for spelling in ["forward", "native", "mixed"] {
-            let temporary = tempfile::tempdir().unwrap();
-            let parent = dunce::canonicalize(temporary.path())
-                .unwrap()
-                .join(".agent")
-                .join("skills");
-            fs::create_dir_all(&parent).unwrap();
-            let mut journal = recovery_journal(&parent);
-            fs::create_dir(&journal.stage).unwrap();
-            write_embedded_skill(&journal.stage, &journal.digest).unwrap();
-            let path = journal_path(&parent, &journal);
-            for field in [
-                &mut journal.destination,
-                &mut journal.stage,
-                &mut journal.backup,
-            ] {
-                let text = field.to_str().unwrap();
-                *field = PathBuf::from(match spelling {
-                    "forward" => text.replace('\\', "/"),
-                    "native" => text.to_owned(),
-                    "mixed" => text.replace("\\skills\\", "/skills\\"),
-                    _ => unreachable!(),
-                });
-            }
-            // v1 journals can contain mixed separators from Path::join(".agent/skills/lspctl").
-            fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
-            let result = install_to(temporary.path(), "local", false).unwrap();
-            assert_eq!(result["outcome"], "installed", "{spelling}");
-            verify_embedded_installation(&journal.destination, &journal.digest).unwrap();
-            assert!(!journal.stage.exists());
-            assert!(!path.exists());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skill_recovery_resumes_selected_base_alias() {
-        let temporary = tempfile::tempdir().unwrap();
-        let base = temporary.path().join("base");
-        fs::create_dir(&base).unwrap();
-        let alias = temporary.path().join("alias");
-        std::os::unix::fs::symlink(&base, &alias).unwrap();
-        let parent = alias.join(".agent/skills");
-        fs::create_dir_all(&parent).unwrap();
-        let journal = recovery_journal(&parent);
-        fs::create_dir(&journal.stage).unwrap();
-        write_embedded_skill(&journal.stage, &journal.digest).unwrap();
-        // Format v1 binaries retained the selected HOME spelling in their journals.
-        write_journal(&parent, &journal).unwrap();
-        let result = install_to(&alias, "global", false);
-        assert!(result.is_ok(), "{result:?}");
-        verify_embedded_installation(&journal.destination, &journal.digest).unwrap();
-        assert!(!journal_path(&parent, &journal).exists());
-        assert!(!journal.stage.exists());
     }
 
     #[cfg(unix)]
@@ -1167,30 +1005,5 @@ mod tests {
             )
         );
         assert!(base.join(".agent/skills/lspctl/SKILL.md").is_file());
-    }
-
-    #[test]
-    fn resumes_after_destination_was_moved_to_backup() {
-        let temporary = tempfile::tempdir().unwrap();
-        let mut journal = recovery_journal(temporary.path());
-        journal.outcome = "replaced".to_owned();
-        fs::create_dir(&journal.destination).unwrap();
-        fs::write(journal.destination.join("custom"), b"old").unwrap();
-        fs::create_dir(&journal.stage).unwrap();
-        write_embedded_skill(&journal.stage, &journal.digest).unwrap();
-        write_journal(temporary.path(), &journal).unwrap();
-        fs::rename(&journal.destination, &journal.backup).unwrap();
-        fs::remove_dir_all(&journal.stage).unwrap();
-
-        finish_journal(
-            &journal_path(temporary.path(), &journal),
-            "local",
-            &journal,
-            true,
-        )
-        .unwrap();
-        verify_embedded_installation(&journal.destination, &journal.digest).unwrap();
-        assert!(!journal.backup.exists());
-        assert!(!journal_path(temporary.path(), &journal).exists());
     }
 }

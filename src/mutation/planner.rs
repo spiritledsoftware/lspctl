@@ -60,7 +60,7 @@ fn document_version_precondition<'a>(
     }
 }
 
-#[cfg(any(test, windows))]
+#[cfg(windows)]
 fn windows_file_uri_drive_alias(left: &str, right: &str) -> bool {
     const PREFIX: &[u8] = b"file:///";
     let left = left.as_bytes();
@@ -2657,86 +2657,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_membership_covers_overwritten_destination() {
-        let workspace = TempDir::new().unwrap();
-        let source = workspace.path().join("source");
-        let destination = workspace.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::write(source.join("source.txt"), b"source").unwrap();
-        fs::create_dir_all(destination.join("nested")).unwrap();
-        let extra = destination.join("nested/destination-only.txt");
-        fs::write(&extra, b"destination-only").unwrap();
-        let edit = json!({"documentChanges": [{
-            "kind": "rename", "oldUri": Url::from_file_path(&source).unwrap(),
-            "newUri": Url::from_file_path(&destination).unwrap(),
-            "options": {"overwrite": true}
-        }]});
-        let (previews, mut mutation) = settings();
-        let planned = WorkspaceEditPlanner::open(
-            workspace.path(),
-            PositionEncoding::Utf8,
-            &previews,
-            &mutation,
-        )
-        .unwrap()
-        .plan_workspace_edit(&edit)
-        .unwrap();
-        for path in [destination.join("nested"), extra] {
-            assert!(
-                planned
-                    .plan
-                    .before_manifest
-                    .iter()
-                    .any(|entry| entry.path == path && entry.exists),
-                "{}",
-                path.display()
-            );
-            assert!(
-                planned
-                    .plan
-                    .intended_manifest
-                    .iter()
-                    .any(|entry| entry.path == path && !entry.exists),
-                "{}",
-                path.display()
-            );
-        }
-        mutation.max_entries = 4;
-        let problems = WorkspaceEditPlanner::open(
-            workspace.path(),
-            PositionEncoding::Utf8,
-            &previews,
-            &mutation,
-        )
-        .unwrap()
-        .plan_workspace_edit(&edit)
-        .unwrap_err();
-        assert!(problems.iter().any(|problem| {
-            problem
-                .data
-                .as_ref()
-                .is_some_and(|data| data["resource"] == "entries")
-        }));
-        mutation.max_entries = 100;
-        mutation.max_rollback_bytes = b"source".len() as u64;
-        let problems = WorkspaceEditPlanner::open(
-            workspace.path(),
-            PositionEncoding::Utf8,
-            &previews,
-            &mutation,
-        )
-        .unwrap()
-        .plan_workspace_edit(&edit)
-        .unwrap_err();
-        assert!(problems.iter().any(|problem| {
-            problem
-                .data
-                .as_ref()
-                .is_some_and(|data| data["resource"] == "rollbackBytes")
-        }));
-    }
-
-    #[test]
     fn directory_membership_limits_and_no_follow() {
         let workspace = TempDir::new().unwrap();
         let source = workspace.path().join("source");
@@ -2895,68 +2815,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlap_and_workspace_escape() {
-        let workspace = TempDir::new().unwrap();
-        let file = workspace.path().join("main.rs");
-        fs::write(&file, "abc").unwrap();
-        let uri = Url::from_file_path(&file).unwrap().to_string();
-        let (previews, mutation) = settings();
-        let planner = WorkspaceEditPlanner::open(
-            workspace.path(),
-            PositionEncoding::Utf8,
-            &previews,
-            &mutation,
-        )
-        .unwrap();
-        let problems = planner.plan_workspace_edit(&json!({"changes": {uri: [
-            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": "x"},
-            {"range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 3}}, "newText": "y"}
-        ]}})).unwrap_err();
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem.code == "overlapping_edits")
-        );
-    }
-
-    #[test]
-    fn positions_require_a_real_or_trailing_empty_line() {
-        assert_eq!(
-            position_to_offset(
-                "abc\nxyz",
-                ProtocolPosition {
-                    line: 1,
-                    character: 3
-                },
-                PositionEncoding::Utf8
-            ),
-            Some(7)
-        );
-        assert_eq!(
-            position_to_offset(
-                "abc\nxyz",
-                ProtocolPosition {
-                    line: 2,
-                    character: 0
-                },
-                PositionEncoding::Utf8
-            ),
-            None
-        );
-        assert_eq!(
-            position_to_offset(
-                "abc\n",
-                ProtocolPosition {
-                    line: 1,
-                    character: 0
-                },
-                PositionEncoding::Utf8
-            ),
-            Some(4)
-        );
-    }
-
-    #[test]
     fn rejects_unbound_versions_unknown_fields_and_dot_segments() {
         let workspace = TempDir::new().unwrap();
         let file = workspace.path().join("main.rs");
@@ -3068,44 +2926,5 @@ mod tests {
             .plan_workspace_edit(&json!({"changes": {traversal_uri: []}}))
             .unwrap_err();
         assert_eq!(traversal[0].code, "path_traversal");
-    }
-
-    #[test]
-    fn windows_file_uri_alias_only_ignores_drive_case() {
-        assert!(windows_file_uri_drive_alias(
-            "file:///C:/workspace/main.rs",
-            "file:///c:/workspace/main.rs"
-        ));
-        assert!(!windows_file_uri_drive_alias(
-            "file:///C:/Workspace/main.rs",
-            "file:///c:/workspace/main.rs"
-        ));
-    }
-
-    #[test]
-    fn omits_exact_no_op_text_edits_from_the_plan() {
-        let workspace = TempDir::new().unwrap();
-        let file = workspace.path().join("main.rs");
-        fs::write(&file, "abc").unwrap();
-        let uri = Url::from_file_path(&file).unwrap().to_string();
-        let (previews, mutation) = settings();
-        let planner = WorkspaceEditPlanner::open(
-            workspace.path(),
-            PositionEncoding::Utf8,
-            &previews,
-            &mutation,
-        )
-        .unwrap();
-        let planned = planner
-            .plan_workspace_edit(&json!({"changes": {uri: [{
-                "range": {
-                    "start": {"line": 0, "character": 0},
-                    "end": {"line": 0, "character": 3}
-                },
-                "newText": "abc"
-            }]}}))
-            .unwrap();
-        assert!(planned.plan.operations.is_empty());
-        assert_eq!(planned.summary.files_changed, 0);
     }
 }

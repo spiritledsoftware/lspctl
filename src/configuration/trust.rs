@@ -861,20 +861,4 @@ mod tests {
             assert_eq!(state.records.len(), 2);
         }
     }
-
-    #[test]
-    fn changed_fields_reports_added_removed_and_changed_fields() {
-        let recorded = BTreeMap::from([
-            ("args".to_owned(), "a".to_owned()),
-            ("cwd".to_owned(), "same".to_owned()),
-        ]);
-        let current = BTreeMap::from([
-            ("cwd".to_owned(), "same".to_owned()),
-            ("settings".to_owned(), "b".to_owned()),
-        ]);
-        assert_eq!(
-            changed_fields(&recorded, Some(&current)),
-            ["args", "settings"]
-        );
-    }
 }

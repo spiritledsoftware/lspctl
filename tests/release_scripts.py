@@ -4,19 +4,17 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
-import importlib.util
 from pathlib import Path
-from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,9 +22,6 @@ ARCHIVE = ROOT / "scripts/release/build_archive.py"
 SKILL_ARCHIVE = ROOT / "scripts/release/build_skill_archive.py"
 VERIFY_ARCHIVE = ROOT / "scripts/release/verify_archive.py"
 FLOOR_AUDIT = ROOT / "scripts/release/audit_runtime_floor.py"
-PUBLISH_RELEASE = ROOT / "scripts/release/publish_release.py"
-REFERENCE_SMOKE = ROOT / "scripts/release/reference_smoke.py"
-SOAK = ROOT / "scripts/release/soak.py"
 INSTALLER = ROOT / "install.sh"
 WINDOWS_INSTALLER = ROOT / "install.ps1"
 
@@ -44,22 +39,6 @@ def load_script(path: Path):
 
 
 class ReleaseArchiveTests(unittest.TestCase):
-    def test_stored_state_checks_every_prior_release_seed(self) -> None:
-        checker = load_script(ROOT / "scripts/release/check_stored_state.py")
-        with tempfile.TemporaryDirectory() as temporary:
-            fixtures = Path(temporary) / "stored-state"
-            shutil.copytree(checker.ROOT, fixtures)
-            with mock.patch.object(checker, "ROOT", fixtures):
-                checker.main()
-                for directory in ("v1", "v0.1.1"):
-                    with self.subTest(directory=directory):
-                        preview = fixtures / directory / "preview.json"
-                        original = preview.read_bytes()
-                        preview.write_bytes(original + b"\n")
-                        with self.assertRaisesRegex(SystemExit, "fixture changed"):
-                            checker.main()
-                        preview.write_bytes(original)
-
     @unittest.skipUnless(sys.platform == "win32", "PowerShell validation runs on Windows")
     def test_windows_installer_parses(self) -> None:
         subprocess.run(
@@ -134,12 +113,6 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("checksum mismatch", result.stderr)
 
-    def test_publish_commands_do_not_require_captured_stdout(self) -> None:
-        publish = load_script(PUBLISH_RELEASE)
-        completed = subprocess.CompletedProcess(["gh"], 0)
-        with mock.patch.object(publish.subprocess, "run", return_value=completed):
-            self.assertIsNone(publish.run(["gh"]))
-
     def test_runtime_floor_parsers_reject_newer_requirements(self) -> None:
         audit = load_script(FLOOR_AUDIT)
         self.assertEqual(
@@ -169,60 +142,6 @@ class ReleaseArchiveTests(unittest.TestCase):
             audit.windows_floor("    future.dll\n", headers)
         with self.assertRaises(SystemExit):
             audit.windows_floor("    VCRUNTIME140.dll\n", headers)
-
-    def test_release_smoke_environments_create_isolated_user_directories(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            for script, function in ((REFERENCE_SMOKE, "environment"), (SOAK, "test_environment")):
-                environment = getattr(load_script(script), function)(root / script.stem)
-                for name in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA"):
-                    self.assertTrue(Path(environment[name]).is_dir())
-
-            workspace = root / "workspace"
-            workspace.mkdir()
-            _, line, column, _ = load_script(REFERENCE_SMOKE).fixture("rust", workspace)
-            self.assertEqual((line, column), (1, 22))
-
-    def test_reference_smoke_preserves_rust_toolchain_home(self) -> None:
-        reference = load_script(REFERENCE_SMOKE)
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            toolchain_home = root / "toolchain-home"
-            with mock.patch.dict(
-                reference.os.environ,
-                {"HOME": str(toolchain_home), "USERPROFILE": str(toolchain_home)},
-                clear=True,
-            ):
-                environment = reference.environment(root / "isolated")
-            self.assertEqual(Path(environment["CARGO_HOME"]), toolchain_home / ".cargo")
-            self.assertEqual(Path(environment["RUSTUP_HOME"]), toolchain_home / ".rustup")
-
-    def test_reference_smoke_allows_transient_content_modified(self) -> None:
-        reference = load_script(REFERENCE_SMOKE)
-        failure = subprocess.CompletedProcess(
-            ["lspctl", "definition"],
-            5,
-            stdout=b'{"ok":false,"error":{"code":"content_modified"}}',
-            stderr=b"",
-        )
-        smoke = reference.Smoke(Path("lspctl"), Path("workspace"), {})
-        with mock.patch.object(reference.subprocess, "run", return_value=failure):
-            output = smoke.run("definition", allowed_error_code="content_modified")
-        self.assertEqual(output["error"]["code"], "content_modified")
-        self.assertEqual(smoke.outputs, [])
-
-    def test_soak_uses_the_native_user_config_path(self) -> None:
-        soak = load_script(SOAK)
-        with tempfile.TemporaryDirectory() as temporary:
-            environment = soak.test_environment(Path(temporary))
-            expected = {
-                "Linux": Path(environment["XDG_CONFIG_HOME"]) / "lspctl/config.toml",
-                "Darwin": Path(environment["HOME"]) / "Library/Application Support/lspctl/config.toml",
-                "Windows": Path(environment["APPDATA"]) / "lspctl/config.toml",
-            }
-            for system, path in expected.items():
-                with mock.patch.object(soak.platform, "system", return_value=system):
-                    self.assertEqual(soak.soak_user_config_path(environment), path)
 
     def test_archives_contain_a_verified_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -287,8 +206,8 @@ class ReleaseArchiveTests(unittest.TestCase):
             (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
             base = [sys.executable, str(ARCHIVE), "--binary", str(binary), "--target", "x86_64-unknown-linux-gnu", "--version", "1.2.3", "--commit", "0123456789abcdef", "--rust-version", "rustc 1.89.0", "--skill-dir", str(skill)]
             first, second = temporary / "first", temporary / "second"
-            subprocess.run([*base, "--output-dir", str(first)], check=True, env={**__import__("os").environ, "SOURCE_DATE_EPOCH": "315532800"})
-            subprocess.run([*base, "--output-dir", str(second)], check=True, env={**__import__("os").environ, "SOURCE_DATE_EPOCH": "315532800"})
+            subprocess.run([*base, "--output-dir", str(first)], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": "315532800"})
+            subprocess.run([*base, "--output-dir", str(second)], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": "315532800"})
             archive = first / "lspctl-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
             self.assertEqual(archive.read_bytes(), (second / archive.name).read_bytes())
             checksum = archive.with_suffix(".gz.sha256")

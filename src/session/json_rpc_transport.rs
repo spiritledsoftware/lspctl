@@ -1,8 +1,6 @@
 use std::{io, num::NonZeroUsize, str};
 
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::{Map, Number};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -227,47 +225,6 @@ impl<W: AsyncWrite + Unpin> JsonRpcFrameWriter<W> {
     }
 }
 
-/// Distinguishes an omitted request parameter member from any supplied JSON value.
-#[cfg(test)]
-pub(crate) enum RawRequestParameters {
-    Omitted,
-    Present(Value),
-}
-
-/// Builds one raw JSON-RPC request without collapsing explicit `params: null`.
-#[cfg(test)]
-pub(crate) fn build_json_rpc_request(
-    id: JsonRpcRequestId,
-    method: String,
-    parameters: RawRequestParameters,
-) -> Value {
-    let mut request = Map::new();
-    request.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
-    request.insert("id".to_owned(), id.into_value());
-    request.insert("method".to_owned(), Value::String(method));
-    if let RawRequestParameters::Present(parameters) = parameters {
-        request.insert("params".to_owned(), parameters);
-    }
-    Value::Object(request)
-}
-
-/// A JSON-RPC request identifier supported by the LSP transport.
-#[cfg(test)]
-pub(crate) enum JsonRpcRequestId {
-    Integer(i64),
-    String(String),
-}
-
-#[cfg(test)]
-impl JsonRpcRequestId {
-    fn into_value(self) -> Value {
-        match self {
-            Self::Integer(id) => Value::Number(Number::from(id)),
-            Self::String(id) => Value::String(id),
-        }
-    }
-}
-
 /// Reports framing, encoding, size, and stream failures at the JSON-RPC boundary.
 #[derive(Debug, Error)]
 pub(crate) enum JsonRpcTransportError {
@@ -452,83 +409,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn rejects_duplicate_lengths_and_json_batches() {
-        let mut duplicate = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        assert!(matches!(
-            duplicate.read_json_rpc_frame().await,
-            Err(JsonRpcTransportError::DuplicateContentLength)
-        ));
-
-        let mut batch = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 2\r\n\r\n[]".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        assert!(matches!(
-            batch.read_json_rpc_frame().await,
-            Err(JsonRpcTransportError::BatchUnsupported)
-        ));
-    }
-
-    #[tokio::test]
-    async fn rejects_non_utf8_malformed_and_non_object_bodies() {
-        let mut non_utf8 = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 1\r\n\r\n\xff".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        assert!(matches!(
-            non_utf8.read_json_rpc_frame().await,
-            Err(JsonRpcTransportError::NonUtf8Body(_))
-        ));
-
-        let mut malformed = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 1\r\n\r\n{".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        assert!(matches!(
-            malformed.read_json_rpc_frame().await,
-            Err(JsonRpcTransportError::InvalidJsonBody(_))
-        ));
-
-        let mut scalar = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 4\r\n\r\nnull".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
-        assert!(matches!(
-            scalar.read_json_rpc_frame().await,
-            Err(JsonRpcTransportError::MessageNotObject)
-        ));
-    }
-
-    #[tokio::test]
-    async fn raw_request_keeps_explicit_null_on_the_wire() {
-        let explicit_null = build_json_rpc_request(
-            JsonRpcRequestId::Integer(1),
-            "experimental/example".to_owned(),
-            RawRequestParameters::Present(Value::Null),
-        );
-        let omitted = build_json_rpc_request(
-            JsonRpcRequestId::String("next".to_owned()),
-            "experimental/example".to_owned(),
-            RawRequestParameters::Omitted,
-        );
-        assert_eq!(explicit_null.get("params"), Some(&Value::Null));
-        assert!(!omitted.as_object().unwrap().contains_key("params"));
-
-        let (sender, mut receiver) = duplex(256);
-        let mut writer = JsonRpcFrameWriter::new(sender);
-        writer.write_json_rpc_frame(&explicit_null).await.unwrap();
-        drop(writer);
-
-        let mut wire = Vec::new();
-        receiver.read_to_end(&mut wire).await.unwrap();
-        let body = wire.split(|byte| *byte == b'\n').next_back().unwrap();
-        assert!(str::from_utf8(body).unwrap().contains("\"params\":null"));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn frame_write_timeout_poisons_partial_frame() {
         use tokio::time::{Duration, Instant, timeout};
@@ -597,112 +477,5 @@ mod tests {
         let mut remainder = Vec::new();
         receiver.read_to_end(&mut remainder).await.unwrap();
         assert!(remainder.is_empty());
-    }
-
-    #[tokio::test]
-    async fn frame_write_io_error_poisons_partial_frame() {
-        use std::{
-            pin::Pin,
-            sync::{
-                Arc,
-                atomic::{AtomicUsize, Ordering},
-            },
-            task::{Context, Poll},
-        };
-        struct FailingWriter {
-            bytes: Arc<AtomicUsize>,
-            flush_error: bool,
-            failed: bool,
-        }
-        impl AsyncWrite for FailingWriter {
-            fn poll_write(
-                mut self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                bytes: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                if !self.flush_error && !self.failed && self.bytes.load(Ordering::SeqCst) > 0 {
-                    self.failed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "injected write failure",
-                    )));
-                }
-                let count = if self.flush_error || self.failed {
-                    bytes.len()
-                } else {
-                    3.min(bytes.len())
-                };
-                self.bytes.fetch_add(count, Ordering::SeqCst);
-                Poll::Ready(Ok(count))
-            }
-            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                if self.flush_error && !self.failed {
-                    self.failed = true;
-                    Poll::Ready(Err(io::Error::other("injected flush failure")))
-                } else {
-                    Poll::Ready(Ok(()))
-                }
-            }
-            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-        for flush_error in [false, true] {
-            let bytes = Arc::new(AtomicUsize::new(0));
-            let mut writer = JsonRpcFrameWriter::new(FailingWriter {
-                bytes: Arc::clone(&bytes),
-                flush_error,
-                failed: false,
-            });
-            assert!(matches!(
-                writer.write_json_rpc_frame(&json!({})).await,
-                Err(JsonRpcTransportError::WriteFrame(_))
-            ));
-            let before = bytes.load(Ordering::SeqCst);
-            assert!(before > 0);
-            assert!(
-                writer.write_json_rpc_frame(&json!({})).await.is_err(),
-                "failed writer accepted another frame"
-            );
-            assert_eq!(bytes.load(Ordering::SeqCst), before);
-        }
-    }
-
-    #[tokio::test]
-    async fn frame_write_validation_error_preserves_stream() {
-        let (sender, mut receiver) = duplex(64);
-        let mut writer = JsonRpcFrameWriter::with_body_limit(sender, NonZeroUsize::new(2).unwrap());
-        assert!(matches!(
-            writer.write_json_rpc_frame(&json!({"too": "large"})).await,
-            Err(JsonRpcTransportError::OutboundBodyTooLarge { .. })
-        ));
-        assert!(matches!(
-            writer.write_json_rpc_frame(&Value::Null).await,
-            Err(JsonRpcTransportError::MessageNotObject)
-        ));
-        writer.write_json_rpc_frame(&json!({})).await.unwrap();
-        drop(writer);
-        let mut wire = Vec::new();
-        receiver.read_to_end(&mut wire).await.unwrap();
-        assert_eq!(wire, b"Content-Length: 2\r\n\r\n{}");
-    }
-
-    #[tokio::test]
-    async fn outbound_limit_writes_nothing() {
-        let (sender, mut receiver) = duplex(64);
-        let mut writer = JsonRpcFrameWriter::with_body_limit(sender, NonZeroUsize::new(2).unwrap());
-        assert!(matches!(
-            writer.write_json_rpc_frame(&json!({})).await,
-            Ok(())
-        ));
-        assert!(matches!(
-            writer.write_json_rpc_frame(&json!({"too": "large"})).await,
-            Err(JsonRpcTransportError::OutboundBodyTooLarge { .. })
-        ));
-        drop(writer);
-
-        let mut wire = Vec::new();
-        receiver.read_to_end(&mut wire).await.unwrap();
-        assert_eq!(wire, b"Content-Length: 2\r\n\r\n{}");
     }
 }

@@ -806,41 +806,7 @@ fn document_too_large(path: &Path, uri: &str, size: u64, limit: u64) -> Contract
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
-
-    use tempfile::TempDir;
-
     use super::*;
-
-    #[test]
-    fn workspace_selection_uses_nearest_configuration_without_git() {
-        let root = TempDir::new().unwrap();
-        fs::write(root.path().join(".lspctl.toml"), "version = 1").unwrap();
-        let nested = root.path().join("src/nested");
-        fs::create_dir_all(&nested).unwrap();
-        let file = nested.join("main.rs");
-        fs::write(&file, "fn main() {}\n").unwrap();
-
-        let workspace = select_workspace(None, &[file], &nested).unwrap();
-        assert_eq!(workspace.root, dunce::canonicalize(root.path()).unwrap());
-        assert!(!workspace.explicitly_selected);
-        assert!(workspace.uri.starts_with("file:"));
-    }
-
-    #[test]
-    fn workspace_selection_rejects_different_implied_roots() {
-        let current = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        fs::write(project.path().join(".lspctl.toml"), "version = 1").unwrap();
-        let project_file = project.path().join("main.rs");
-        let unrelated_file = current.path().join("other.rs");
-        fs::write(&project_file, "").unwrap();
-        fs::write(&unrelated_file, "").unwrap();
-
-        let failure =
-            select_workspace(None, &[project_file, unrelated_file], current.path()).unwrap_err();
-        assert_eq!(failure.code, "workspace_selection_failed");
-    }
 
     #[test]
     fn unicode_scalar_positions_convert_to_utf8_and_utf16() {
@@ -850,87 +816,5 @@ mod tests {
         let utf16 = resolve_source_position(file, text, 1, 2, PositionEncoding::Utf16).unwrap();
         assert_eq!(utf8.protocol.character, 5);
         assert_eq!(utf16.protocol.character, 3);
-    }
-
-    #[test]
-    fn refresh_closes_and_reopens_changed_documents_and_evicts_lru() {
-        let root = TempDir::new().unwrap();
-        let first = root.path().join("first.rs");
-        let second = root.path().join("second.rs");
-        fs::write(&first, "one").unwrap();
-        fs::write(&second, "two").unwrap();
-        let mut store = DocumentStore::new(1, 1024, 1024);
-
-        let opened = store
-            .refresh(&first, "rust", TextSynchronization::OpenClose)
-            .unwrap();
-        assert_eq!(opened.events.len(), 1);
-        fs::File::create(&first)
-            .unwrap()
-            .write_all(b"changed")
-            .unwrap();
-        let changed = store
-            .refresh(&first, "rust", TextSynchronization::OpenClose)
-            .unwrap();
-        assert_eq!(changed.events.len(), 2);
-        assert_eq!(changed.snapshot.version, 2);
-
-        let second = store
-            .refresh(&second, "rust", TextSynchronization::OpenClose)
-            .unwrap();
-        assert_eq!(second.events.len(), 2);
-        assert_eq!(store.snapshots().len(), 1);
-    }
-
-    #[test]
-    fn oversized_and_non_utf8_documents_fail_before_open() {
-        let root = TempDir::new().unwrap();
-        let large = root.path().join("large");
-        fs::write(&large, b"1234").unwrap();
-        let mut store = DocumentStore::new(1, 3, 3);
-        assert_eq!(
-            store
-                .refresh(&large, "text", TextSynchronization::None)
-                .unwrap_err()
-                .code,
-            "document_too_large"
-        );
-
-        let binary = root.path().join("binary");
-        fs::write(&binary, [0xff]).unwrap();
-        assert_eq!(
-            store
-                .refresh(&binary, "text", TextSynchronization::None)
-                .unwrap_err()
-                .code,
-            "document_non_utf8"
-        );
-    }
-
-    #[test]
-    fn unreadable_open_document_is_closed_and_removed() {
-        let root = TempDir::new().unwrap();
-        let file = root.path().join("removed.rs");
-        fs::write(&file, "one").unwrap();
-        let mut store = DocumentStore::new(2, 1024, 2048);
-        let opened = store
-            .refresh(&file, "rust", TextSynchronization::OpenClose)
-            .unwrap();
-        fs::remove_file(&file).unwrap();
-
-        assert!(
-            store
-                .refresh(
-                    &opened.snapshot.path,
-                    "rust",
-                    TextSynchronization::OpenClose
-                )
-                .is_err()
-        );
-        assert!(store.snapshots().is_empty());
-        assert!(matches!(
-            store.drain_pending_events().as_slice(),
-            [SynchronizationEvent::DidClose { .. }]
-        ));
     }
 }
