@@ -45,7 +45,7 @@ jobs:
         toolchain: ["1.89", stable]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Install Rust
@@ -65,7 +65,7 @@ jobs:
   dependencies:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -76,7 +76,7 @@ jobs:
     needs: [verify, dependencies]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Package and install from locked source
@@ -98,7 +98,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Install stable Rust
@@ -113,10 +113,10 @@ jobs:
           python3 scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/lspctl --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
           cargo build --locked --release --target ${{ matrix.target }} --features fake-server --bin lspctl-fake-server
           python3 scripts/release/floor_smoke.py --archive "dist/lspctl-v${VERSION}-${{ matrix.target }}.tar.gz" --fake-server target/${{ matrix.target }}/release/lspctl-fake-server --target ${{ matrix.target }} --output dist/floor-smoke-${{ matrix.target }}.json
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/lspctl-v*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lspctl-${{ matrix.target }}
           path: dist/
@@ -137,10 +137,10 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13.7"
       - uses: ilammy/msvc-dev-cmd@v1
@@ -154,10 +154,10 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
       - name: Audit runtime floor
         run: python scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/${{ contains(matrix.target, 'windows') && 'lspctl.exe' || 'lspctl' }} --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/lspctl-v*.${{ contains(matrix.target, 'windows') && 'zip' || 'tar.gz' }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lspctl-${{ matrix.target }}
           path: dist/
@@ -167,7 +167,7 @@ jobs:
     needs: [archive-linux, archive-native, runtime-floors, companion-skill, extended-acceptance]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Block incomplete release acceptance
@@ -177,15 +177,15 @@ jobs:
     needs: package
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Build and verify companion skill archive
         run: python scripts/release/package.py --target x86_64-unknown-linux-gnu --skill-only --output-dir dist
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/lspctl-agent-skill-v*.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lspctl-agent-skill
           path: dist/lspctl-agent-skill-v*.zip*
@@ -212,10 +212,10 @@ jobs:
             fake: lspctl-fake-server.exe
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: lspctl-${{ matrix.target }}
           path: dist
@@ -228,7 +228,7 @@ jobs:
           VERSION=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           cargo build --locked --release --features fake-server --bin lspctl-fake-server
           python scripts/release/floor_smoke.py --archive "dist/lspctl-v${VERSION}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/release/${{ matrix.fake }} --target ${{ matrix.target }} --output floor-smoke.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: floor-smoke-${{ matrix.target }}
           path: floor-smoke.json
@@ -241,10 +241,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: lspctl-*
           path: dist

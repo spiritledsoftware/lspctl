@@ -52,13 +52,13 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: scripts/release/homebrew_formula.sh
           sparse-checkout-cone-mode: false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: spiritledsoftware/homebrew-tap
           token: ${{ steps.app-token.outputs.token }}
