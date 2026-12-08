@@ -1,21 +1,26 @@
-# lspctl
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/lockup-light.png">
+    <img alt="lspctl" src="assets/brand/lockup-light.png" width="420">
+  </picture>
+</p>
 
-[![Crates.io](https://img.shields.io/crates/v/lspctl.svg)](https://crates.io/crates/lspctl)
-[![Acceptance](https://github.com/spiritledsoftware/lspctl/actions/workflows/ci.yml/badge.svg)](https://github.com/spiritledsoftware/lspctl/actions/workflows/ci.yml)
-[![License](https://img.shields.io/crates/l/lspctl.svg)](LICENSE-MIT)
+<p align="center">
+  <a href="https://crates.io/crates/lspctl"><img src="https://img.shields.io/crates/v/lspctl.svg" alt="Crates.io"></a>
+  <a href="https://github.com/spiritledsoftware/lspctl/actions/workflows/ci.yml"><img src="https://github.com/spiritledsoftware/lspctl/actions/workflows/ci.yml/badge.svg" alt="Acceptance"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/crates/l/lspctl.svg" alt="License"></a>
+</p>
 
-**Language-server code intelligence for coding agents and shell scripts.**
+<p align="center"><strong>Language-server code intelligence for coding agents and shell scripts.</strong></p>
 
-`lspctl` lets tools query installed Language Server Protocol servers without
-embedding an editor. It returns one versioned JSON object per invocation and
-keeps language servers warm between calls.
+`lspctl` queries installed Language Server Protocol servers from the terminal so coding agents and shell scripts get compiler-accurate navigation and refactors without an editor or MCP setup. Every call returns one versioned JSON object and reuses warm background language-server sessions between invocations.
 
-- Query definitions, references, hover, symbols, and diagnostics.
-- Preview renames, formatting, code actions, and other filesystem changes
-  before applying them.
-- Reuse long-lived server sessions while keeping each CLI call scriptable.
-- Inspect the complete command and output contract offline.
-- Run on Linux, macOS, and Windows with any compatible language server.
+- Query definitions, references, hover, symbols, and pull or published diagnostics across your workspace.
+- Preview renames, formatting, and code actions as contextual diffs before touching disk, with stale-state checks and durable Receipts.
+- Keep language servers warm per workspace and config with no global daemon to manage.
+- Share `.lspctl.toml` safely in git behind declaration-bound Trust grants.
+- Run on Linux, macOS, and Windows with any stdio language server, plus `lspctl skill install` for coding agents and `lspctl raw` for uncovered methods.
 
 ## See lspctl in action
 
@@ -23,7 +28,7 @@ keeps language servers warm between calls.
 
 [Download the silent MP4](assets/demo/lspctl-agent-rename.mp4?raw=1).
 
-Both Agents received the same prompt, model, Tokio commit, and prepared dependency state; the treatment added the released `lspctl` CLI and bundled skill, with rust-analyzer indexed before recording. [Read the methodology and sanitized transcripts](docs/demo.md).
+On an internal Tokio rename (`Tx::send` to `send_value`, 3 files, 5 edits), baseline Pi used 12 discovery tool calls (20 total, 69s) while Pi with `lspctl` used 4 discovery calls (8 total, 54s) and applied an inspected Preview. Both runs used the same prompt, model, Tokio commit, and prepared dependency state, with `rust-analyzer` pre-indexed for the `lspctl` run (one recorded demonstration, not a benchmark). [Read the methodology and sanitized transcripts](docs/demo.md).
 
 ## Install
 
@@ -115,6 +120,18 @@ progress and retry after it clears when an expected result is empty:
 lspctl session status --workspace . --server rust | jq '.result.progress'
 ```
 
+### 3. Install the companion agent skill
+
+Install the bundled workflow guidance so coding agents use `lspctl` directly:
+
+```sh
+lspctl skill install
+```
+
+This writes `.agent/skills/lspctl` in the current repository. Use
+`lspctl skill install --global` to install it under your home directory
+instead. Existing unmanaged files are not replaced without `--replace`.
+
 ## Preview and apply changes
 
 Mutation queries never edit files directly. They persist an immutable Preview
@@ -133,7 +150,8 @@ lspctl apply "$preview_id" | jq
 
 Before applying, `lspctl` rechecks the inspected Preview against the Workspace,
 server configuration, authorization, and filesystem state. Every completed
-Application records a durable Receipt; stale changes have no force-apply path.
+Application records a durable Receipt, and stale changes have no force-apply
+path.
 
 ## Project configuration and Trust
 
@@ -160,18 +178,6 @@ lspctl schema --full > lspctl-schema.json  # complete registry for tooling
 Branch on stable fields such as `ok`, `error.code`, `error.retry`, and
 `error.delivery` rather than parsing messages. The installed binary's schema is
 the source of truth for its command syntax.
-
-## Install the companion agent skill
-
-Install the bundled workflow guidance into the current repository:
-
-```sh
-lspctl skill install
-```
-
-This writes `.agent/skills/lspctl`. Use `lspctl skill install --global` to install
-it under your home directory instead. Existing unmanaged files are not replaced
-without `--replace`.
 
 ## Development
 
