@@ -401,7 +401,7 @@ fn finish_terminal_cleanup(
     transaction: &TransactionRecord,
     preview_id: &str,
 ) -> bool {
-    if cleanup_transaction_artifacts(transaction).is_err()
+    cleanup_transaction_artifacts(transaction).is_err()
         || store.retire_preview_after_recovery(preview_id).is_err()
         || store
             .remove_transaction(&transaction.transaction_id)
@@ -409,10 +409,6 @@ fn finish_terminal_cleanup(
         || store
             .mark_receipt_cleanup_complete(&transaction.receipt_id)
             .is_err()
-    {
-        return true;
-    }
-    false
 }
 
 fn post_commit_file_operations(stored: &StoredPreview) -> Vec<Value> {
