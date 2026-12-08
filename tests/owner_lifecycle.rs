@@ -1375,7 +1375,7 @@ fn owner_write_request_stall_is_bounded() {
     // The payload fits the explicitly configured limits.
     let fixture = Fixture::with_configuration(
         &[&event_argument],
-        "[protocol]\nmax_message_bytes = 16777216\n[synchronization]\nmax_document_bytes = 16777216\n[session]\nshutdown_timeout = '200ms'\n",
+        "[protocol]\nmax_message_bytes = 16777216\n[session]\nshutdown_timeout = '200ms'\n",
     );
     let _cleanup = StopOwnerOnPanic(&fixture, "fake");
     let marker = fixture.workspace.join("write-ready");
@@ -1403,7 +1403,7 @@ fn owner_write_request_stall_is_bounded() {
             "--method",
             "test/write-gate",
             "--params-json",
-            &json!({"marker": gate_marker, "breakInput": false}).to_string(),
+            &json!({"marker": gate_marker}).to_string(),
         ],
     );
     wait_for_write_marker(&gate_marker, deadline);
@@ -1424,7 +1424,7 @@ fn owner_write_request_stall_is_bounded() {
     let mut blocked = WriteCaller::spawn(&fixture, "blocked", &arguments);
     let generation = wait_for_write_queue(&fixture, "test/write-gate", 1, deadline);
     // Capabilities is ahead of this second gate. Once it is answered, the gate
-    // holds dispatch while the real CLI prepares its large request/Document.
+    // holds dispatch while the real CLI prepares its large request.
     let mut dispatch_gate = WriteDispatch::connect(&fixture, deadline);
     dispatch_gate.send(
         "test/write-dispatch-gate",
@@ -1679,16 +1679,13 @@ impl Drop for StopOwnerOnPanic<'_> {
     }
 }
 
-fn related_diagnostic_documents(fixture: &Fixture) -> (String, String) {
+fn related_diagnostic_documents(fixture: &Fixture) -> String {
     for name in ["main.rs", "related.rs"] {
         fs::write(fixture.workspace.join(name), "fn example() {}\n").unwrap();
     }
-    let uri = |name| {
-        url::Url::from_file_path(dunce::canonicalize(fixture.workspace.join(name)).unwrap())
-            .unwrap()
-            .to_string()
-    };
-    (uri("main.rs"), uri("related.rs"))
+    url::Url::from_file_path(dunce::canonicalize(fixture.workspace.join("related.rs")).unwrap())
+        .unwrap()
+        .to_string()
 }
 
 fn related_diagnostic_query(fixture: &Fixture) -> Value {
@@ -1745,7 +1742,7 @@ fn assert_related_diagnostic_response(response: &Value, related: &str, revision:
 fn related_diagnostics_from_partial_chunks_survive_cli_invocations() {
     let fixture = Fixture::with_server_arguments(&["--related-diagnostics=partial"]);
     let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let (_, related) = related_diagnostic_documents(&fixture);
+    let related = related_diagnostic_documents(&fixture);
     let first = related_diagnostic_query(&fixture);
     assert_related_diagnostic_response(&first, &related, 1);
     for revision in 2..=3 {

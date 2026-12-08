@@ -3,20 +3,39 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import json
 import os
 import platform
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "scripts/release/build_archive.py"
+SKILL_ARCHIVE = ROOT / "scripts/release/build_skill_archive.py"
 VERIFY_ARCHIVE = ROOT / "scripts/release/verify_archive.py"
+FLOOR_AUDIT = ROOT / "scripts/release/audit_runtime_floor.py"
 INSTALLER = ROOT / "install.sh"
 WINDOWS_INSTALLER = ROOT / "install.ps1"
+
+
+def load_script(path: Path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
+    return module
 
 
 class ReleaseArchiveTests(unittest.TestCase):
@@ -94,6 +113,89 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("checksum mismatch", result.stderr)
 
+    def test_runtime_floor_parsers_reject_newer_requirements(self) -> None:
+        audit = load_script(FLOOR_AUDIT)
+        self.assertEqual(
+            audit.linux_floor("Version: GLIBC_2.17 GLIBC_2.28")["requiredGlibc"],
+            "2.28",
+        )
+        with self.assertRaises(SystemExit):
+            audit.linux_floor("Version: GLIBC_2.34")
+        self.assertEqual(
+            audit.macos_floor(
+                "cmd LC_BUILD_VERSION\n  minos 12.0\n      sdk 15.5\n     tool LD\n  version 1167.5\n"
+            )["minimumOs"],
+            "12.0",
+        )
+        self.assertEqual(
+            audit.macos_floor(
+                "      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version 10.15\n      sdk 11.0\n"
+            )["minimumOs"],
+            "10.15",
+        )
+        with self.assertRaises(SystemExit):
+            audit.macos_floor("cmd LC_BUILD_VERSION\n  minos 13.0\n")
+        dependents = "    KERNEL32.dll\n    bcryptprimitives.dll\n    combase.dll\n"
+        headers = "  10.00 operating system version\n  6.00 subsystem version\n"
+        self.assertEqual(audit.windows_floor(dependents, headers)["encodedOsVersion"], "10.00")
+        with self.assertRaises(SystemExit):
+            audit.windows_floor("    future.dll\n", headers)
+        with self.assertRaises(SystemExit):
+            audit.windows_floor("    VCRUNTIME140.dll\n", headers)
+
+    def test_archives_contain_a_verified_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            skill = temporary / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+
+            for target, extension in (("x86_64-unknown-linux-gnu", "tar.gz"), ("x86_64-pc-windows-msvc", "zip")):
+                binary = temporary / ("lspctl.exe" if "windows" in target else "lspctl")
+                binary.write_bytes(b"production binary\n")
+                output = temporary / target
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(ARCHIVE),
+                        "--binary",
+                        str(binary),
+                        "--target",
+                        target,
+                        "--version",
+                        "1.2.3",
+                        "--commit",
+                        "0123456789abcdef",
+                        "--rust-version",
+                        "rustc 1.89.0",
+                        "--skill-dir",
+                        str(skill),
+                        "--output-dir",
+                        str(output),
+                    ],
+                    check=True,
+                )
+                archive = output / f"lspctl-v1.2.3-{target}.{extension}"
+                prefix = f"lspctl-v1.2.3-{target}"
+                if extension == "zip":
+                    with zipfile.ZipFile(archive) as contents:
+                        manifest = json.loads(contents.read(f"{prefix}/manifest.json"))
+                        names = contents.namelist()
+                else:
+                    with tarfile.open(archive) as contents:
+                        manifest = json.loads(contents.extractfile(f"{prefix}/manifest.json").read())
+                        names = contents.getnames()
+                self.assertIn(f"{prefix}/skills/lspctl/SKILL.md", names)
+                self.assertEqual(manifest["version"], "1.2.3")
+                self.assertTrue(manifest["skillDigest"].startswith("sha256:"))
+                self.assertEqual(
+                    manifest["referenceServers"]["rustAnalyzer"]["version"],
+                    "2026-08-31",
+                )
+                checksum = (output / f"lspctl-v1.2.3-{target}.{extension}.sha256").read_text(encoding="ascii")
+                self.assertTrue(checksum.startswith(hashlib.sha256(archive.read_bytes()).hexdigest()))
+                subprocess.run([sys.executable, str(VERIFY_ARCHIVE), str(archive), "--target", target, "--version", "1.2.3"], check=True)
+
     def test_archives_are_reproducible_and_reject_tampered_payloads(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
@@ -112,6 +214,18 @@ class ReleaseArchiveTests(unittest.TestCase):
             checksum.write_text("0" * 64 + f"  {archive.name}\n", encoding="ascii")
             result = subprocess.run([sys.executable, str(VERIFY_ARCHIVE), str(archive), "--target", "x86_64-unknown-linux-gnu", "--version", "1.2.3"], text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
+
+    def test_companion_skill_archive_has_manifest_and_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output"
+            subprocess.run([sys.executable, str(SKILL_ARCHIVE), "--version", "1.2.3", "--schema-json", str(ROOT / "assets/contract/catalog.json"), "--output-dir", str(output)], check=True)
+            archive = output / "lspctl-agent-skill-v1.2.3.zip"
+            with zipfile.ZipFile(archive) as contents:
+                manifest = json.loads(contents.read("lspctl-agent-skill-v1.2.3/manifest.json"))
+                self.assertIn("lspctl-agent-skill-v1.2.3/skills/lspctl/SKILL.md", contents.namelist())
+            self.assertEqual(manifest["version"], "1.2.3")
+            self.assertTrue(manifest["skillDigest"].startswith("sha256:"))
+            self.assertTrue(manifest["schemaDigest"].startswith("sha256:"))
 
 
 if __name__ == "__main__":

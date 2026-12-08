@@ -973,4 +973,38 @@ mod tests {
             }
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_recovery_rejects_existing_symlink_ancestor() {
+        for ancestor in [".agent", ".agent/skills"] {
+            let temporary = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            fs::create_dir(outside.path().join("skills")).unwrap();
+            fs::write(outside.path().join("sentinel"), b"untouched").unwrap();
+            let link = temporary.path().join(ancestor);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            let before = read_tree(outside.path()).unwrap();
+            let result = install_to(temporary.path(), "local", false);
+            assert!(read_tree(outside.path()).unwrap() == before, "{ancestor}");
+            assert!(result.is_err());
+        }
+        // Aliases at the selected-base boundary are legitimate, unlike aliases below it.
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().join("base");
+        fs::create_dir(&base).unwrap();
+        let alias = temporary.path().join("alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        let result = install_to(&alias, "local", false).unwrap();
+        assert_eq!(
+            result["resolvedPath"],
+            json!(
+                dunce::canonicalize(&base)
+                    .unwrap()
+                    .join(".agent/skills/lspctl")
+            )
+        );
+        assert!(base.join(".agent/skills/lspctl/SKILL.md").is_file());
+    }
 }
