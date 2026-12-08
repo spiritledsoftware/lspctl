@@ -1,21 +1,40 @@
-name: Release candidate
+name: Release
 
+# release-please.yml calls this with the tag of the draft GitHub release it just made: it runs the full release
+# acceptance matrix, builds and smokes all native archives and the companion skill ZIP, attests build provenance,
+# uploads assets, publishes the crate and GitHub release, and updates spiritledsoftware/homebrew-tap.
+# Dispatch it manually with a tag to recover or finish an incomplete release run idempotently.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, such as v0.2.0
+        required: true
+        type: string
+    secrets:
+      CARGO_REGISTRY_TOKEN:
+        required: true
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a release to build and publish, such as v0.2.0
+        required: true
+        type: string
 
 permissions:
   contents: read
   id-token: write
   attestations: write
 
-env:
-  LSPCTL_BUILD_COMMIT: ${{ github.sha }}
-
 jobs:
   extended-acceptance:
     uses: ./.github/workflows/nightly.yml
+    with:
+      ref: ${{ inputs.tag }}
 
   verify:
     name: ${{ matrix.os }} / Rust ${{ matrix.toolchain }}
@@ -27,6 +46,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install Rust
         shell: bash
         run: |
@@ -45,6 +66,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
@@ -54,6 +77,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Package and install from locked source
         run: python scripts/release/check_package.py
 
@@ -74,6 +99,8 @@ jobs:
     container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Install stable Rust
         shell: bash
         run: |
@@ -111,6 +138,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.7"
@@ -139,6 +168,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Block incomplete release acceptance
         run: python scripts/release/check_gates.py --require-complete
 
@@ -147,6 +178,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Build and verify companion skill archive
         run: python scripts/release/package.py --target x86_64-unknown-linux-gnu --skill-only --output-dir dist
       - uses: actions/attest-build-provenance@v2
@@ -180,6 +213,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           name: lspctl-${{ matrix.target }}
@@ -200,20 +235,34 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: inputs.tag != ''
     needs: required-gates
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           pattern: lspctl-*
           path: dist
           merge-multiple: true
       - name: Publish immutable crate and release assets
-        run: python scripts/release/publish_release.py --tag "${GITHUB_REF_NAME}" --assets dist
+        run: python scripts/release/publish_release.py --tag "${{ inputs.tag }}" --assets dist
         env:
           GH_TOKEN: ${{ github.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  homebrew:
+    if: inputs.tag != ''
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ inputs.tag }}
+    secrets:
+      RELEASE_APP_CLIENT_ID: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

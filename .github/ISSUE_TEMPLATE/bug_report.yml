@@ -1,0 +1,66 @@
+name: Bug report
+description: Something lspctl does wrong, or a crash.
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. `lspctl` is early, so bug reports are welcome and appreciated.
+        Please redact any private repository paths, environment variables, or credentials before submitting.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The exact `lspctl` commands and relevant `.lspctl.toml` or user configuration (with secrets redacted).
+      placeholder: |
+        1. `lspctl definition --workspace . --server rust --file src/main.rs --line 12 --column 8`
+        2. ...
+    validations:
+      required: true
+
+  - type: input
+    id: server
+    attributes:
+      label: Language server and version
+      placeholder: rust-analyzer 2026-08-31 / typescript-language-server 6.0.0 / basedpyright 1.39.10
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: lspctl version
+      description: Output of `lspctl version`, or the commit you built.
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: macOS 15 (arm64) / Ubuntu 24.04 (x86_64) / Windows 11 (x86_64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: JSON output or protocol trace
+      description: Paste the `lspctl` JSON response (or `--trace-protocol` output) with any private paths removed.
+      render: json
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and removed any private paths or credentials.
+          required: true

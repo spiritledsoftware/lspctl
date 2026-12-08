@@ -67,23 +67,24 @@ def release_state(tag: str) -> dict[str, object] | None:
     return json.loads(completed.stdout)
 
 
-def ensure_release(tag: str, notes: Path) -> dict[str, object]:
+def ensure_release(tag: str, notes: Path | None) -> dict[str, object]:
     state = release_state(tag)
     if state is None:
-        run(
-            [
-                "gh",
-                "release",
-                "create",
-                tag,
-                "--verify-tag",
-                "--draft",
-                "--title",
-                tag,
-                "--notes-file",
-                str(notes),
-            ]
-        )
+        command = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            "--verify-tag",
+            "--draft",
+            "--title",
+            tag,
+        ]
+        if notes is not None and notes.is_file():
+            command.extend(["--notes-file", str(notes)])
+        else:
+            command.append("--generate-notes")
+        run(command)
         state = release_state(tag)
     assert state is not None
     return state
@@ -152,16 +153,14 @@ def main() -> None:
     if arguments.tag != f"v{version}":
         raise SystemExit(f"tag {arguments.tag!r} does not match crate version {version!r}")
     notes = ROOT / "docs/releases" / f"v{version}.md"
-    if not notes.is_file():
-        raise SystemExit(f"release notes are missing: {notes}")
     if not os.environ.get("CARGO_REGISTRY_TOKEN"):
         raise SystemExit("CARGO_REGISTRY_TOKEN is required")
     assets = expected_assets(arguments.assets.resolve(), version)
-    state = ensure_release(arguments.tag, notes)
+    state = ensure_release(arguments.tag, notes if notes.is_file() else None)
     upload_missing_assets(arguments.tag, assets, state)
     publish_crate(version)
     if bool(state["isDraft"]):
-        run(["gh", "release", "edit", arguments.tag, "--draft=false"])
+        run(["gh", "release", "edit", arguments.tag, "--draft=false", "--latest"])
 
 
 if __name__ == "__main__":

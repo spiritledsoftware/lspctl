@@ -187,8 +187,7 @@ cargo clippy --locked --all-targets --features fake-server -- -D warnings
 cargo test --locked --all-targets --features fake-server
 ```
 
-See the [v0.1.2 release notes](docs/releases/v0.1.2.md) for the tested platform
-floors, reference-server versions, and artifact provenance.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor setup and release details, [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v0.1.2.md](docs/releases/v0.1.2.md) for release notes and tested platform floors, and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 
 ## License
 

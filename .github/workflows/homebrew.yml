@@ -1,0 +1,134 @@
+name: Homebrew
+
+# release.yml invokes this workflow after publishing a stable GitHub Release:
+# it renders Formula/lspctl.rb via scripts/release/homebrew_formula.sh from the
+# release's per-archive .sha256 sidecars and opens + squash-merges a PR into
+# spiritledsoftware/homebrew-tap using a scoped GitHub App token
+# (RELEASE_APP_CLIENT_ID / RELEASE_APP_PRIVATE_KEY).
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, such as v0.2.0
+        required: true
+        type: string
+    secrets:
+      RELEASE_APP_CLIENT_ID:
+        required: true
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published release, such as v0.1.2
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew
+  cancel-in-progress: false
+
+jobs:
+  formula:
+    # Forks have no tap to write to.
+    if: github.repository_owner == 'spiritledsoftware'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      TAP: spiritledsoftware/homebrew-tap
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release/homebrew_formula.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: spiritledsoftware/homebrew-tap
+          token: ${{ steps.app-token.outputs.token }}
+          path: tap
+
+      - name: Render and validate Formula/lspctl.rb
+        id: render
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "${TAG}" --json isDraft --jq .isDraft --repo "${GITHUB_REPOSITORY}")" != "false" ]; then
+            echo "::error::release ${TAG} is not published"
+            exit 1
+          fi
+          version="${TAG#v}"
+          current=""
+          if [ -f tap/Formula/lspctl.rb ]; then
+            current="$(sed -n 's|.*/releases/download/v\([^/]*\)/.*|\1|p' tap/Formula/lspctl.rb | head -n1)"
+          fi
+          if [ -n "${current}" ] && [ "$(printf '%s\n%s\n' "${current}" "${version}" | sort -V | tail -n1)" != "${version}" ]; then
+            echo "::notice::tap already has lspctl ${current}, newer than ${version}; leaving untouched"
+            exit 0
+          fi
+          sums_dir="${RUNNER_TEMP}/sums"
+          mkdir -p "${sums_dir}"
+          gh release download "${TAG}" \
+            --pattern "lspctl-v${version}-*.tar.gz.sha256" \
+            --dir "${sums_dir}" \
+            --repo "${GITHUB_REPOSITORY}"
+          cat "${sums_dir}"/lspctl-v"${version}"-*.tar.gz.sha256 > "${RUNNER_TEMP}/SHA256SUMS"
+          mkdir -p tap/Formula
+          sh scripts/release/homebrew_formula.sh "${version}" "${RUNNER_TEMP}/SHA256SUMS" > tap/Formula/lspctl.rb
+          ruby -c tap/Formula/lspctl.rb
+          if [ -z "$(git -C tap status --porcelain Formula/lspctl.rb)" ]; then
+            echo "::notice::tap already has identical Formula/lspctl.rb for ${version}"
+            exit 0
+          fi
+          git -C tap diff Formula/lspctl.rb || true
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Open and squash-merge tap PR
+        if: steps.render.outputs.version != ''
+        working-directory: tap
+        run: |
+          set -euo pipefail
+          branch="lspctl-${VERSION}"
+          bot="${APP_SLUG}[bot]"
+          user_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+          git config user.name "${bot}"
+          git config user.email "${user_id}+${bot}@users.noreply.github.com"
+          git switch -C "${branch}"
+          git add Formula/lspctl.rb
+          git commit -m "lspctl ${VERSION}"
+          git push --force origin "${branch}"
+          if ! gh pr view "${branch}" --repo "${TAP}" --json state --jq .state 2>/dev/null | grep -qx OPEN; then
+            gh pr create \
+              --repo "${TAP}" \
+              --head "${branch}" \
+              --title "lspctl ${VERSION}" \
+              --body "$(cat <<EOF
+          Bumps lspctl to [v${VERSION}](${SERVER}/${GITHUB_REPOSITORY}/releases/tag/v${VERSION}).
+
+          Rendered by \`scripts/release/homebrew_formula.sh\` from the release's SHA-256 sidecars in [this run](${SERVER}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+          EOF
+          )"
+          fi
+          gh pr merge "${branch}" --repo "${TAP}" --squash --delete-branch
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          VERSION: ${{ steps.render.outputs.version }}
+          SERVER: ${{ github.server_url }}

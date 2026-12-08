@@ -1,0 +1,38 @@
+name: PR title
+
+# Pull requests are squashed, and the PR title becomes the commit subject on main, which release-please reads for the
+# next version and the changelog. So the title must be a Conventional Commit: `feat: ...`, `fix(owner): ...`.
+# pull_request runs with a read-only token (including on forks' PRs) and avoids GitHub's default pull_request_target block.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    name: Conventional Commit title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          types: |
+            feat
+            fix
+            perf
+            revert
+            docs
+            refactor
+            test
+            build
+            ci
+            chore
+            style
+          requireScope: false
+          # The subject is the rest of the title: lower case at the start, like `fix: preserve owner diagnostics`,
+          # but a proper noun or canonical term such as Owner, Preview, or Workspace may open it.
+          subjectPattern: ^.+$

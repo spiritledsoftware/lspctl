@@ -1,0 +1,36 @@
+# Weekly dependency updates, grouped to keep the PR count low. Dependabot's security updates (a repository setting)
+# open their own PRs as soon as an advisory lands, whatever this schedule says.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Let a new release settle a week before proposing it.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    # Conventional Commits, as the PR title check asks; chore, so an update alone makes no release.
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    ignore:
+      # Its refs name toolchains, not action versions: @stable, and MSRV refs kept with rust-version in Cargo.toml.
+      - dependency-name: dtolnay/rust-toolchain
+    groups:
+      actions:
+        patterns: ["*"]

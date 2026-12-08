@@ -5,9 +5,23 @@ edition = "2024"
 rust-version = "1.89"
 default-run = "lspctl"
 description = "Agent-facing command-line client for Language Server Protocol servers"
+homepage = "https://github.com/spiritledsoftware/lspctl"
 repository = "https://github.com/spiritledsoftware/lspctl"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+keywords = ["lsp", "cli", "language-server", "ai-agents", "developer-tools"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+  "/.agents",
+  "/.github",
+  "/.pi",
+  "/assets/brand",
+  "/assets/demo",
+  "/docs",
+  "/install.ps1",
+  "/install.sh",
+  "/scripts",
+]
 
 [features]
 fake-server = []
