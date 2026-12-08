@@ -23,7 +23,14 @@
   "packages": {
     ".": {
       "package-name": "lspctl",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "assets/contract/catalog.json",
+          "jsonpath": "$.binaryVersion"
+        }
+      ]
     }
   }
 }
