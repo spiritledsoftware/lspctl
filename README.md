@@ -24,13 +24,23 @@
 
 ## See lspctl in action
 
-![Animated side-by-side terminal demo: baseline Pi searches Tokio source while Pi with lspctl inspects and applies a five-reference semantic rename Preview](assets/demo/lspctl-agent-rename.webp)
+![Animated product walkthrough of lspctl: semantic references, Preview diff inspection, Apply with Receipt, and stale-file rejection on Tokio's Tx::send rename](assets/demo/lspctl-demo.webp)
 
-[Download the silent MP4](assets/demo/lspctl-agent-rename.mp4?raw=1).
+[Download the 1080p MP4](assets/demo/lspctl-demo.mp4?raw=1).
 
-On an internal Tokio rename (`Tx::send` to `send_value`, 3 files, 5 edits), baseline Pi used 12 discovery tool calls (20 total, 69s) while Pi with `lspctl` used 4 discovery calls (8 total, 54s) and applied an inspected Preview. Both runs used the same prompt, model, Tokio commit, and prepared dependency state, with `rust-analyzer` pre-indexed for the `lspctl` run (one recorded demonstration, not a benchmark). [Read the methodology and sanitized transcripts](docs/demo.md).
+Walkthrough of renaming `tokio::sync::mpsc::chan::Tx::send` to `send_value`: text search floods an agent with unrelated `.send(` matches across Tokio, while a warm `lspctl` session resolves the exact 5 semantic locations across 3 files, renders an inspectable Preview diff before touching disk, applies with a durable Receipt, and fails closed (`preview_stale`, exit 6) if a file changes underneath.
 
-## Install
+## Install with your coding agent
+
+Paste this prompt into your coding agent inside any project:
+
+```text
+Follow the instructions at https://raw.githubusercontent.com/spiritledsoftware/lspctl/main/skills/install-lspctl/SKILL.md to install and set up lspctl for this project.
+```
+
+Your agent installs `lspctl`, detects this repo's languages and installed language servers, writes your user config or project `.lspctl.toml` (with explicit Trust approval), installs the bundled `lspctl` skill, and verifies setup with a live query.
+
+## Manual install
 
 ### Homebrew
 
