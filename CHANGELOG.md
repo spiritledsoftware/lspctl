@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/spiritledsoftware/lspctl/compare/v0.1.3...v0.1.4) (2026-12-09)
+
+
+### Documentation
+
+* add demo video and agent-driven install skill ([4f288b8](https://github.com/spiritledsoftware/lspctl/commit/4f288b888ddbd37aa631573d2949005454ef7d17))
+
 ## [0.1.3](https://github.com/spiritledsoftware/lspctl/compare/v0.1.2...v0.1.3) (2026-12-08)
 
 
