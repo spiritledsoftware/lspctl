@@ -149,9 +149,12 @@ jobs:
       - name: Install stable Rust
         shell: bash
         run: rustup toolchain install stable --profile minimal
-      - name: Build and verify archive
+      - name: Resolve checked-out commit
+        id: meta
         shell: bash
-        run: python scripts/release/package.py --target ${{ matrix.target }} --commit "$(git rev-parse HEAD)" --output-dir dist
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build and verify archive
+        run: python scripts/release/package.py --target ${{ matrix.target }} --commit ${{ steps.meta.outputs.commit }} --output-dir dist
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
       - name: Audit runtime floor
@@ -227,13 +230,18 @@ jobs:
       - name: Install stable Rust
         shell: bash
         run: rustup toolchain install stable --profile minimal
-      - name: Build independent fixture and smoke extracted archive
+      - name: Resolve checked-out commit and version
+        id: meta
         shell: bash
         run: |
-          COMMIT=$(git rev-parse HEAD)
-          VERSION=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
-          LSPCTL_BUILD_COMMIT="$COMMIT" cargo build --locked --release --features fake-server --bin lspctl-fake-server
-          python scripts/release/floor_smoke.py --archive "dist/lspctl-v${VERSION}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/release/${{ matrix.fake }} --target ${{ matrix.target }} --output floor-smoke.json
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
+      - name: Build independent fixture and smoke extracted archive
+        env:
+          LSPCTL_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          cargo build --locked --release --features fake-server --bin lspctl-fake-server
+          python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/release/${{ matrix.fake }} --target ${{ matrix.target }} --output floor-smoke.json
       - uses: actions/upload-artifact@v7
         with:
           name: floor-smoke-${{ matrix.target }}
