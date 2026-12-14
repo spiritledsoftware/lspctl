@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/spiritledsoftware/lspctl/compare/v0.1.4...v0.1.5) (2026-12-14)
+
+
+### Bug Fixes
+
+* **session:** drain reader frames before dispatch and retire owner endpoint before stop reply ([#93](https://github.com/spiritledsoftware/lspctl/issues/93)) ([a16ac72](https://github.com/spiritledsoftware/lspctl/commit/a16ac72736ba9d45f143b94ce1643d44ef306aad))
+
 ## [0.1.4](https://github.com/spiritledsoftware/lspctl/compare/v0.1.3...v0.1.4) (2026-12-09)
 
 
