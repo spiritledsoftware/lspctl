@@ -24,12 +24,14 @@ checksums. The script rejects missing or symlinked skill payloads.
 a checksum and skill/schema digests. `package.py --skill-only` derives the
 schema from the built release binary before archiving the skill.
 
-`release.yml` uses native hosted runners for the five supported targets. Linux
-builds and smokes inside architecture-native manylinux 2.28 containers; macOS
-sets a 12.0 deployment target; Windows uses the MSVC target. Static audits
-reject a GLIBC symbol above 2.28, a Mach-O minimum above macOS 12, or an
-unreviewed Windows runtime import/PE version. Hosted native runners also smoke
-every extracted archive before build-provenance attestation and upload.
+`release.yml` builds and smokes all five supported targets across Linux, macOS
+(Blacksmith Apple Silicon runners), and Windows. Linux builds and smokes inside
+architecture-native manylinux 2.28 containers; macOS builds both
+`aarch64-apple-darwin` and `x86_64-apple-darwin` with a 12.0 deployment target
+(smoking `x86_64-apple-darwin` under Rosetta 2); Windows uses the MSVC target.
+Static audits reject a GLIBC symbol above 2.28, a Mach-O minimum above macOS 12,
+or an unreviewed Windows runtime import/PE version. Every extracted archive is
+smoked before build-provenance attestation and upload.
 
 ## Extended acceptance
 
