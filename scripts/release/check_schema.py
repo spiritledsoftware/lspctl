@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 from pathlib import Path
@@ -16,8 +17,16 @@ def load(path: Path) -> object:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", type=Path)
+    arguments = parser.parse_args()
+    command = (
+        [str(arguments.binary), "schema", "--full"]
+        if arguments.binary
+        else ["cargo", "run", "--locked", "--quiet", "--", "schema", "--full"]
+    )
     output = subprocess.run(
-        ["cargo", "run", "--locked", "--quiet", "--", "schema", "--full"],
+        command,
         cwd=ROOT,
         check=True,
         capture_output=True,

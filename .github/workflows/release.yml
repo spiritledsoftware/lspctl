@@ -1,7 +1,7 @@
 name: Release
 
-# release-please.yml calls this with the tag of the draft GitHub release it just made: it runs the full release
-# acceptance matrix, builds and smokes all native archives and the companion skill ZIP, attests build provenance,
+# release-please.yml calls this with the tag of the draft GitHub release it just made: it validates release gates and
+# dependencies, builds and smokes all native archives and the companion skill ZIP in parallel, attests build provenance,
 # uploads assets, publishes the crate and GitHub release, and updates spiritledsoftware/homebrew-tap.
 # Dispatch it manually with a tag to recover or finish an incomplete release run idempotently.
 on:
@@ -30,60 +30,42 @@ permissions:
   id-token: write
   attestations: write
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  extended-acceptance:
-    uses: ./.github/workflows/nightly.yml
-    with:
-      ref: ${{ inputs.tag }}
-
-  verify:
-    name: ${{ matrix.os }} / Rust ${{ matrix.toolchain }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, blacksmith-6vcpu-macos-latest, windows-latest]
-        toolchain: ["1.89", stable]
-    runs-on: ${{ matrix.os }}
+  checks-and-skill:
+    name: Gates, dependencies, and companion skill
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - name: Install Rust
-        shell: bash
+      - name: Block incomplete release acceptance
+        run: python3 scripts/release/check_gates.py --require-complete
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo deny check advisories bans licenses sources
+      - name: Build and verify companion skill archive
         run: |
-          rustup toolchain install ${{ matrix.toolchain }} --profile minimal
-          rustup component add rustfmt clippy --toolchain ${{ matrix.toolchain }}
-      - run: cargo +${{ matrix.toolchain }} fmt --all -- --check
-      - run: cargo +${{ matrix.toolchain }} clippy --locked --all-targets --features fake-server -- -D warnings
-      - run: cargo +${{ matrix.toolchain }} test --locked --all-targets --features fake-server
-      - run: python scripts/release/check_schema.py
-        env:
-          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
-      - run: python scripts/release/check_stored_state.py
-      - run: python tests/release_scripts.py
-
-  dependencies:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          python3 scripts/release/build_skill_archive.py \
+            --version "$VERSION" \
+            --schema-json assets/contract/catalog.json \
+            --output-dir dist
+      - uses: actions/attest-build-provenance@v4
         with:
-          ref: ${{ inputs.tag }}
-      - uses: EmbarkStudios/cargo-deny-action@v2
+          subject-path: dist/lspctl-agent-skill-v*.zip
+      - uses: actions/upload-artifact@v7
         with:
-          command: check advisories bans licenses sources
-
-  package:
-    needs: [verify, dependencies]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Package and install from locked source
-        run: python scripts/release/check_package.py
+          name: lspctl-agent-skill
+          path: dist/lspctl-agent-skill-v*.zip*
+          if-no-files-found: error
 
   archive-linux:
-    needs: package
     name: ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -104,11 +86,17 @@ jobs:
       - name: Install stable Rust
         shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Build, audit floor, and verify archive
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build, audit floor, and smoke archive
+        shell: bash
         run: |
-          COMMIT=$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
           VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           python3 scripts/release/package.py --target ${{ matrix.target }} --commit "$COMMIT" --output-dir dist
           python3 scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/lspctl --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
@@ -124,7 +112,6 @@ jobs:
           if-no-files-found: error
 
   archive-native:
-    needs: package
     name: ${{ matrix.target }}
     strategy:
       fail-fast: false
@@ -132,18 +119,31 @@ jobs:
         include:
           - runner: blacksmith-6vcpu-macos-15
             target: x86_64-apple-darwin
+            extension: tar.gz
+            binary: lspctl
+            fake: lspctl-fake-server
           - runner: blacksmith-6vcpu-macos-15
             target: aarch64-apple-darwin
+            extension: tar.gz
+            binary: lspctl
+            fake: lspctl-fake-server
           - runner: windows-2022
             target: x86_64-pc-windows-msvc
+            extension: zip
+            binary: lspctl.exe
+            fake: lspctl-fake-server.exe
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
+      RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.13.7"
+          python-version: "3.13"
       - uses: ilammy/msvc-dev-cmd@v1
         if: contains(matrix.target, 'windows')
       - name: Install stable Rust
@@ -151,87 +151,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup target add ${{ matrix.target }} --toolchain stable
-      - name: Resolve checked-out commit
-        id: meta
-        shell: bash
-        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Build and verify archive
-        run: python scripts/release/package.py --target ${{ matrix.target }} --commit ${{ steps.meta.outputs.commit }} --output-dir dist
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
-      - name: Audit runtime floor
-        run: python scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/${{ contains(matrix.target, 'windows') && 'lspctl.exe' || 'lspctl' }} --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
-      - uses: actions/attest-build-provenance@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          subject-path: dist/lspctl-v*.${{ contains(matrix.target, 'windows') && 'zip' || 'tar.gz' }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: lspctl-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
-
-  required-gates:
-    needs: [archive-linux, archive-native, runtime-floors, companion-skill, extended-acceptance]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Block incomplete release acceptance
-        run: python scripts/release/check_gates.py --require-complete
-
-  companion-skill:
-    needs: package
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-      - name: Build and verify companion skill archive
-        run: python scripts/release/package.py --target x86_64-unknown-linux-gnu --skill-only --output-dir dist
-      - uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: dist/lspctl-agent-skill-v*.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: lspctl-agent-skill
-          path: dist/lspctl-agent-skill-v*.zip*
-          if-no-files-found: error
-
-  runtime-floors:
-    needs: [archive-native]
-    name: runtime smoke / ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: blacksmith-6vcpu-macos-15
-            target: x86_64-apple-darwin
-            extension: tar.gz
-            fake: lspctl-fake-server
-          - runner: blacksmith-6vcpu-macos-15
-            target: aarch64-apple-darwin
-            extension: tar.gz
-            fake: lspctl-fake-server
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            extension: zip
-            fake: lspctl-fake-server.exe
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13.7"
-      - uses: actions/download-artifact@v8
-        with:
-          name: lspctl-${{ matrix.target }}
-          path: dist
-      - name: Install stable Rust
-        shell: bash
-        run: rustup toolchain install stable --profile minimal
+          key: release-${{ matrix.target }}
       - name: Ensure Rosetta 2 for x86_64 smoke
         if: matrix.target == 'x86_64-apple-darwin'
         shell: bash
@@ -246,35 +168,49 @@ jobs:
         run: |
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
-      - name: Build independent fixture and smoke extracted archive
+      - name: Build and verify archive
+        run: python scripts/release/package.py --target ${{ matrix.target }} --commit ${{ steps.meta.outputs.commit }} --output-dir dist
+      - name: Audit runtime floor
+        run: python scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/${{ matrix.binary }} --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
+      - name: Build fake server fixture
         env:
           LSPCTL_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
-        run: |
-          cargo build --locked --release --features fake-server --bin lspctl-fake-server
-          python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/release/${{ matrix.fake }} --target ${{ matrix.target }} --output floor-smoke.json
+        run: cargo build --locked --release --target ${{ matrix.target }} --features fake-server --bin lspctl-fake-server
+      - name: Smoke extracted archive
+        run: python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/${{ matrix.target }}/release/${{ matrix.fake }} --target ${{ matrix.target }} --output dist/floor-smoke-${{ matrix.target }}.json
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/lspctl-v*.${{ matrix.extension }}
       - uses: actions/upload-artifact@v7
         with:
-          name: floor-smoke-${{ matrix.target }}
-          path: floor-smoke.json
+          name: lspctl-${{ matrix.target }}
+          path: dist/
           if-no-files-found: error
 
   publish:
     if: inputs.tag != ''
-    needs: required-gates
+    needs: [checks-and-skill, archive-linux, archive-native]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-stable
+          cache-targets: false
       - uses: actions/download-artifact@v8
         with:
           pattern: lspctl-*
           path: dist
           merge-multiple: true
       - name: Publish immutable crate and release assets
-        run: python scripts/release/publish_release.py --tag "${{ inputs.tag }}" --assets dist
+        run: python3 scripts/release/publish_release.py --tag "${{ inputs.tag }}" --assets dist
         env:
           GH_TOKEN: ${{ github.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

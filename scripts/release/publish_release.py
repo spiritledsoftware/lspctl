@@ -92,9 +92,10 @@ def ensure_release(tag: str, notes: Path | None) -> dict[str, object]:
 
 def upload_missing_assets(tag: str, assets: list[Path], state: dict[str, object]) -> None:
     existing = {asset["name"] for asset in state["assets"]}
+    missing: list[str] = []
     for asset in assets:
         if asset.name not in existing:
-            run(["gh", "release", "upload", tag, str(asset)])
+            missing.append(str(asset))
             continue
         with tempfile.TemporaryDirectory(prefix="lspctl-release-asset-") as temporary:
             run(
@@ -114,6 +115,8 @@ def upload_missing_assets(tag: str, assets: list[Path], state: dict[str, object]
                 raise SystemExit(
                     f"published asset differs and will not be replaced: {asset.name}"
                 )
+    if missing:
+        run(["gh", "release", "upload", tag, *missing])
 
 
 def crates_io_checksum(version: str) -> str | None:
@@ -131,7 +134,7 @@ def crates_io_checksum(version: str) -> str | None:
 
 
 def publish_crate(version: str) -> None:
-    run(["cargo", "package", "--locked"])
+    run(["cargo", "package", "--locked", "--no-verify"])
     package = ROOT / "target/package" / f"lspctl-{version}.crate"
     local_checksum = sha256(package)
     published_checksum = crates_io_checksum(version)

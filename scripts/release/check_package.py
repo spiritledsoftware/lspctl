@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -14,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--debug", action="store_true")
+    arguments = parser.parse_args()
     metadata = json.loads(
         subprocess.run(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"],
@@ -25,15 +29,19 @@ def main() -> None:
     )
     package = next(item for item in metadata["packages"] if item["name"] == "lspctl")
     subprocess.run(["cargo", "package", "--locked", "--allow-dirty", "--no-verify"], cwd=ROOT, check=True)
-    crate = ROOT / "target/package" / f"lspctl-{package['version']}.crate"
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
+    crate = target_dir / "package" / f"lspctl-{package['version']}.crate"
     if not crate.is_file():
         raise SystemExit("cargo package did not create the expected crate")
     with tempfile.TemporaryDirectory(
         prefix="lspctl-install-", ignore_cleanup_errors=True
     ) as temporary:
         root = Path(temporary)
+        install = ["cargo", "install", "--locked", "--path", ".", "--root", str(root)]
+        if arguments.debug:
+            install.append("--debug")
         subprocess.run(
-            ["cargo", "install", "--locked", "--path", ".", "--root", str(root)],
+            install,
             cwd=ROOT,
             check=True,
         )
