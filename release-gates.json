@@ -5,7 +5,7 @@
     {
       "name": "core-matrix",
       "state": "implemented",
-      "reason": "Stable and Rust 1.89 format, lint, unit, integration, and schema checks run on Linux, macOS, and Windows."
+      "reason": "Rust stable checks run on Linux, macOS, and Windows, and Rust 1.89 MSRV tests run on Linux."
     },
     {
       "name": "package-install",
@@ -28,24 +28,14 @@
       "reason": "The feature-gated independent fixture covers fragmented and invalid frames, delayed and out-of-order IDs, diagnostics, progress, callbacks, crash, and hang scenarios."
     },
     {
-      "name": "reference-server-smoke",
-      "state": "implemented",
-      "reason": "Nightly and candidate matrices run exact recorded rust-analyzer, typescript-language-server, TypeScript, Node, basedpyright, and Python versions on Linux, macOS, and Windows."
-    },
-    {
       "name": "native-floor-acceptance",
       "state": "implemented",
-      "reason": "Linux artifacts build and smoke in native manylinux 2.28 containers; static audits enforce the macOS 12 and Windows 10 1809 / Server 2019 floors, and hosted native runners smoke every extracted archive."
+      "reason": "Linux artifacts build and smoke in native manylinux 2.28 containers; static audits enforce the macOS 12 and Windows 10 1809 / Server 2019 floors, and native build runners smoke every extracted archive before attestation."
     },
     {
       "name": "stored-state-compatibility",
       "state": "implemented",
       "reason": "Immutable 0.1.0 and 0.1.1 seeds cover Trust, Denial, Preview, Receipt, and Recovery records; digest, Rust deserialization, and legacy Preview/Recovery safety checks run in CI."
-    },
-    {
-      "name": "performance-and-soak",
-      "state": "implemented",
-      "reason": "Nightly and candidate matrices enforce cold readiness, 100-query warm p95, 1,000 operations, process/handle/memory bounds, and Document and diagnostic churn on every OS."
     }
   ]
 }

@@ -37,7 +37,9 @@ def main() -> None:
         build.extend(("--target", target))
     environment = {**os.environ, "LSPCTL_BUILD_COMMIT": arguments.commit}
     if target and "windows-msvc" in target:
-        environment["RUSTFLAGS"] = f'{environment.get("RUSTFLAGS", "")} -C target-feature=+crt-static'.strip()
+        flags = environment.get("RUSTFLAGS", "")
+        if "+crt-static" not in flags:
+            environment["RUSTFLAGS"] = f"{flags} -C target-feature=+crt-static".strip()
     subprocess.run(build, cwd=ROOT, check=True, env=environment)
     binary = ROOT / "target" / (Path(arguments.target) / "release" if target else Path("release")) / f"lspctl{suffix}"
     rust_version = command(["rustc", "-Vv"]).splitlines()[0]

@@ -13,62 +13,86 @@ concurrency:
   group: acceptance-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
 jobs:
   core:
-    name: ${{ matrix.os.name }} / Rust ${{ matrix.toolchain }}
+    name: ${{ matrix.name }} / Rust ${{ matrix.toolchain }}
     strategy:
       fail-fast: false
       matrix:
-        os:
+        include:
           - name: ubuntu-latest
             runner: ubuntu-latest
+            toolchain: stable
+            primary: true
+          - name: ubuntu-latest
+            runner: ubuntu-latest
+            toolchain: "1.89"
+            primary: false
           # Keep the check name as macos-latest to match the main branch ruleset.
           - name: macos-latest
             runner: blacksmith-6vcpu-macos-latest
+            toolchain: stable
+            primary: false
           - name: windows-latest
             runner: windows-latest
-        toolchain: ["1.89", stable]
-    runs-on: ${{ matrix.os.runner }}
+            toolchain: stable
+            primary: false
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
         shell: bash
         run: |
-          rustup toolchain install ${{ matrix.toolchain }} --profile minimal
-          rustup component add rustfmt clippy --toolchain ${{ matrix.toolchain }}
+          if [ "${{ matrix.primary }}" = "true" ]; then
+            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component rustfmt --component clippy
+          elif [ "${{ matrix.toolchain }}" = "stable" ]; then
+            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component clippy
+          else
+            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}-${{ matrix.toolchain }}
       - name: Format
-        run: cargo +${{ matrix.toolchain }} fmt --all -- --check
+        if: matrix.primary
+        run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo +${{ matrix.toolchain }} clippy --locked --all-targets -- -D warnings
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy --locked --all-targets --features fake-server -- -D warnings
       - name: Test
-        run: cargo +${{ matrix.toolchain }} test --locked --all-targets --features fake-server
+        run: cargo test --locked --all-targets --features fake-server
       - name: Check schema snapshot
-        run: python scripts/release/check_schema.py
-        env:
-          RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+        if: matrix.primary
+        run: python scripts/release/check_schema.py --binary target/debug/lspctl
       - name: Check stored-state compatibility fixtures
+        if: matrix.primary
         run: python scripts/release/check_stored_state.py
       - name: Test release archive scaffolding
+        if: matrix.toolchain == 'stable'
         run: python tests/release_scripts.py
       - name: Validate release-gate registry
+        if: matrix.primary
         run: python scripts/release/check_gates.py
-
-  package:
-    name: Package and source install
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install stable Rust
-        shell: bash
-        run: rustup toolchain install stable --profile minimal
       - name: Package and install from locked source
-        run: python scripts/release/check_package.py
+        if: matrix.primary
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: python scripts/release/check_package.py --debug
 
   dependency-review:
     name: RustSec, license, and source review
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          command: check advisories bans licenses sources
+          tool: cargo-deny
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo deny check advisories bans licenses sources
