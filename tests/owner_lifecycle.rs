@@ -1560,27 +1560,21 @@ fn owner_write_shutdown_uses_one_budget() {
     assert_write_server_alive(&marker);
     fs::write(marker.with_extension("dispatch"), "release").unwrap();
     assert_eq!(gate.finish(deadline)["ok"], true);
+    let mut stop = WriteDispatch::connect(&fixture, deadline);
     let started = Instant::now();
-    let stopped = WriteCaller::spawn(
-        &fixture,
-        "stop",
-        &[
-            "session",
-            "stop",
-            "--workspace",
-            workspace,
-            "--server",
-            "fake",
-        ],
-    )
-    .finish(deadline);
+    stop.send_request(json!({"kind": "stop", "force": false}), deadline);
+    let stopped = stop.finish(deadline);
+    let stop_elapsed = started.elapsed();
     assert_eq!(stopped["ok"], true, "{stopped}");
-    wait_for_write_retirement(&fixture, &marker, deadline);
     assert!(
-        started.elapsed() < Duration::from_millis(900),
-        "shutdown spent multiple 500ms budgets: {:?}",
-        started.elapsed()
+        stop_elapsed >= Duration::from_millis(450),
+        "shutdown did not wait out its stalled write budget: {stop_elapsed:?}"
     );
+    assert!(
+        stop_elapsed < Duration::from_millis(900),
+        "shutdown spent multiple 500ms budgets: {stop_elapsed:?}"
+    );
+    wait_for_write_retirement(&fixture, &marker, deadline);
 }
 
 #[test]
@@ -1614,20 +1608,9 @@ fn owner_reports_bounded_stderr_after_an_unexpected_server_exit() {
 }
 
 #[test]
-fn owner_bounds_tracks_and_cancels_server_requests() {
+fn owner_cancels_queued_server_request() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace.to_str().unwrap();
-
-    let bounded = fixture.command(&[
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "test/server-request-limit",
-    ]);
-    assert_eq!(bounded["result"], json!({"accepted": 64, "busy": 1}));
 
     let cancelled = fixture.command(&[
         "raw",

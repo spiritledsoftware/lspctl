@@ -131,6 +131,76 @@ struct PendingServerRequest {
     message: Value,
 }
 
+#[derive(Default)]
+struct ServerRequestQueue {
+    pending: BTreeMap<ServerRequestId, PendingServerRequest>,
+    processing: BTreeSet<ServerRequestId>,
+    order: VecDeque<ServerRequestId>,
+}
+
+impl ServerRequestQueue {
+    fn enqueue(&mut self, message: Value) -> Result<Option<Value>, String> {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let Some(key) = ServerRequestId::from_value(&id) else {
+            return Ok(Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid server request identifier",
+                None,
+            )));
+        };
+        if self.pending.contains_key(&key) || self.processing.contains(&key) {
+            return Err("The server reused an active request identifier".to_owned());
+        }
+        if self.pending.len() + self.processing.len() >= SERVER_REQUEST_LIMIT {
+            return Ok(Some(json_rpc_error(
+                id,
+                -32803,
+                "Client busy",
+                Some(json!({"reason": "client_busy", "limit": SERVER_REQUEST_LIMIT})),
+            )));
+        }
+        self.order.push_back(key.clone());
+        self.pending.insert(key, PendingServerRequest { message });
+        Ok(None)
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn pop_next_for_processing(&mut self) -> Option<(ServerRequestId, PendingServerRequest)> {
+        while let Some(key) = self.order.pop_front() {
+            if let Some(pending) = self.pending.remove(&key) {
+                self.processing.insert(key.clone());
+                return Some((key, pending));
+            }
+            // A cancelled request leaves an order tombstone so cancellation
+            // never needs an O(n) queue scan.
+        }
+        None
+    }
+
+    fn finish_processing(&mut self, key: &ServerRequestId) {
+        self.processing.remove(key);
+    }
+
+    fn cancel(&mut self, message: &Value) -> Option<Value> {
+        let id = message.pointer("/params/id")?;
+        let key = ServerRequestId::from_value(id)?;
+        let pending = self.pending.remove(&key)?;
+        if self.pending.is_empty() {
+            self.order.clear();
+        }
+        Some(json_rpc_error(
+            pending.message.get("id").cloned().unwrap_or(Value::Null),
+            -32800,
+            "Request cancelled",
+            None,
+        ))
+    }
+}
+
 struct ReaderQuiescenceRequest {
     quiescent: oneshot::Sender<()>,
     resume: oneshot::Receiver<()>,
@@ -153,9 +223,7 @@ struct LspRuntime {
     diagnostics: DiagnosticCache,
     documents: DocumentStore,
     progress: BTreeMap<String, Value>,
-    server_requests: BTreeMap<ServerRequestId, PendingServerRequest>,
-    processing_server_requests: BTreeSet<ServerRequestId>,
-    server_request_order: VecDeque<ServerRequestId>,
+    server_requests: ServerRequestQueue,
     settings: Value,
     workspace_uri: String,
     workspace_path: PathBuf,
@@ -275,6 +343,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             && let Some(pending) = pending_stop.take()
         {
             lsp.graceful_shutdown().await;
+            let _ = fs::remove_file(&bootstrap.endpoint_path);
             let result = stop_result(&bootstrap.owner_generation, false);
             let _ = pending
                 .response
@@ -339,6 +408,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                                 request_cancelled("force_stop"),
                             ).await;
                             lsp.process.terminate_process_tree(Duration::ZERO).await;
+                            let _ = fs::remove_file(&bootstrap.endpoint_path);
                             let result = stop_result(&bootstrap.owner_generation, true);
                             if let Some(graceful) = pending_stop.take() {
                                 let _ = graceful.response.send(OwnerResponse::success(
@@ -687,9 +757,7 @@ impl LspRuntime {
                 settings.max_total_text_bytes,
             ),
             progress: BTreeMap::new(),
-            server_requests: BTreeMap::new(),
-            processing_server_requests: BTreeSet::new(),
-            server_request_order: VecDeque::new(),
+            server_requests: ServerRequestQueue::default(),
             settings: settings.settings.clone(),
             workspace_uri: bootstrap.workspace_uri.clone(),
             workspace_path: bootstrap.workspace_path.clone(),
@@ -1157,43 +1225,16 @@ impl LspRuntime {
         active: &mut BTreeMap<i64, ActiveQuery>,
         deadline: TokioInstant,
     ) -> Result<(), String> {
-        let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let Some(key) = ServerRequestId::from_value(&id) else {
-            let response = json_rpc_error(
-                Value::Null,
-                -32600,
-                "Invalid server request identifier",
-                None,
-            );
-            return self
-                .write_server_response(&response, active, deadline)
-                .await;
-        };
-        if self.server_requests.contains_key(&key) || self.processing_server_requests.contains(&key)
-        {
-            return Err("The server reused an active request identifier".to_owned());
-        }
-        if self.server_requests.len() + self.processing_server_requests.len()
-            >= SERVER_REQUEST_LIMIT
-        {
-            let response = json_rpc_error(
-                id,
-                -32803,
-                "Client busy",
-                Some(json!({"reason": "client_busy", "limit": SERVER_REQUEST_LIMIT})),
-            );
+        if let Some(response) = self.server_requests.enqueue(message)? {
             return self
                 .write_server_response(&response, active, deadline)
                 .await;
         }
-        self.server_request_order.push_back(key.clone());
-        self.server_requests
-            .insert(key, PendingServerRequest { message });
         Ok(())
     }
 
     fn has_pending_server_requests(&self) -> bool {
-        !self.server_request_order.is_empty()
+        self.server_requests.has_pending()
     }
 
     async fn process_next_server_request(
@@ -1202,15 +1243,15 @@ impl LspRuntime {
         drain_frames: bool,
         deadline: TokioInstant,
     ) -> Result<(), String> {
-        let Some(key) = self.server_request_order.pop_front() else {
+        if drain_frames {
+            let reader_resume = self.drain_reader_frames(active, deadline).await?;
+            reader_resume
+                .send(())
+                .map_err(|_| "The LSP reader pump stopped before resuming".to_owned())?;
+        }
+        let Some((key, pending)) = self.server_requests.pop_next_for_processing() else {
             return Ok(());
         };
-        let Some(pending) = self.server_requests.remove(&key) else {
-            // A cancelled request leaves an order tombstone so cancellation
-            // never needs an O(n) queue scan.
-            return Ok(());
-        };
-        self.processing_server_requests.insert(key.clone());
         let response = if pending.message["method"] == "workspace/applyEdit" {
             self.handle_apply_edit_callback(&pending.message, active, deadline)
                 .await
@@ -1234,7 +1275,7 @@ impl LspRuntime {
         } else {
             None
         };
-        self.processing_server_requests.remove(&key);
+        self.server_requests.finish_processing(&key);
         if let Some(reader_resume) = reader_resume {
             reader_resume
                 .send(())
@@ -1313,10 +1354,10 @@ impl LspRuntime {
         let Some(id) = message.pointer("/params/id") else {
             return Ok(());
         };
-        let Some(key) = ServerRequestId::from_value(id) else {
+        if ServerRequestId::from_value(id).is_none() {
             return Ok(());
-        };
-        let Some(pending) = self.server_requests.remove(&key) else {
+        }
+        let Some(response) = self.server_requests.cancel(message) else {
             self.log.push(
                 "server_request_cancellation",
                 "debug",
@@ -1324,12 +1365,6 @@ impl LspRuntime {
             );
             return Ok(());
         };
-        let response = json_rpc_error(
-            pending.message.get("id").cloned().unwrap_or(Value::Null),
-            -32800,
-            "Request cancelled",
-            None,
-        );
         self.write_server_response(&response, active, deadline)
             .await
     }
@@ -2158,6 +2193,7 @@ impl LspRuntime {
         }
 
         if self.fatal_transport_failure.is_some() || !self.writer.is_reusable() {
+            self.process.terminate_process_tree(Duration::ZERO).await;
             return;
         }
         let id = self.next_request_id;
@@ -3388,5 +3424,90 @@ mod tests {
         })
         .await
         .expect("authenticated Query test watchdog");
+    }
+
+    #[test]
+    fn server_request_queue_bounds_duplicates_and_cancels_deterministically() {
+        let mut queue = ServerRequestQueue::default();
+        let make_request = |id: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "workspace/configuration",
+                "params": {"items": [{"section": "fixture"}]}
+            })
+        };
+
+        for index in 0..SERVER_REQUEST_LIMIT {
+            assert!(
+                queue
+                    .enqueue(make_request(&format!("cb-{index}")))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // Duplicate while pending is a protocol violation.
+        assert!(queue.enqueue(make_request("cb-0")).is_err());
+
+        // 65th concurrent request is rejected with client_busy.
+        let busy = queue
+            .enqueue(make_request("cb-overflow"))
+            .unwrap()
+            .expect("65th request must receive client_busy");
+        assert_eq!(busy["id"], "cb-overflow");
+        assert_eq!(busy["error"]["code"], -32803);
+        assert_eq!(busy["error"]["data"]["reason"], "client_busy");
+        assert_eq!(busy["error"]["data"]["limit"], SERVER_REQUEST_LIMIT);
+
+        // Moving one request into processing still counts against the limit and duplicate check.
+        let (first_key, first_pending) = queue
+            .pop_next_for_processing()
+            .expect("first queued request");
+        assert_eq!(first_pending.message["id"], "cb-0");
+        assert!(queue.enqueue(make_request("cb-0")).is_err());
+        assert_eq!(
+            queue
+                .enqueue(make_request("cb-overflow-processing"))
+                .unwrap()
+                .expect("processing request still consumes capacity")["error"]["code"],
+            -32803
+        );
+        // Late cancellation for an already-processing request is ignored.
+        assert!(
+            queue
+                .cancel(&json!({"method": "$/cancelRequest", "params": {"id": "cb-0"}}))
+                .is_none()
+        );
+
+        // Cancelling a pending request emits -32800 and frees its slot immediately.
+        let cancelled = queue
+            .cancel(&json!({"method": "$/cancelRequest", "params": {"id": "cb-1"}}))
+            .expect("pending request must be cancelled");
+        assert_eq!(cancelled["id"], "cb-1");
+        assert_eq!(cancelled["error"]["code"], -32800);
+        assert!(
+            queue
+                .enqueue(make_request("cb-replacement"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Popping skips the cancelled tombstone for cb-1 and returns cb-2 next.
+        let (second_key, second_pending) = queue
+            .pop_next_for_processing()
+            .expect("next live queued request");
+        assert_eq!(second_pending.message["id"], "cb-2");
+        queue.finish_processing(&first_key);
+        queue.finish_processing(&second_key);
+
+        // Drain the rest and verify exact count (cb-3..cb-63 + cb-replacement = 62).
+        let mut drained = 0;
+        while let Some((key, _)) = queue.pop_next_for_processing() {
+            queue.finish_processing(&key);
+            drained += 1;
+        }
+        assert_eq!(drained, SERVER_REQUEST_LIMIT - 2);
+        assert!(!queue.has_pending());
     }
 }
