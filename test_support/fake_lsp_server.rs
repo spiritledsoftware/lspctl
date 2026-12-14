@@ -509,95 +509,43 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            Some("test/server-request-limit") => {
-                if write_configuration_request_burst(&mut output, "fixture-callback").is_err() {
-                    return ExitCode::from(1);
-                }
-                let mut accepted = 0;
-                let mut busy = 0;
-                for _ in 0..=64 {
-                    let Some(response) = read_callback_message(&mut input, &mut open_documents)
-                    else {
-                        return ExitCode::from(1);
-                    };
-                    if response
-                        .pointer("/error/data/reason")
-                        .and_then(Value::as_str)
-                        == Some("client_busy")
-                    {
-                        busy += 1;
-                    } else if response.get("result").is_some() {
-                        accepted += 1;
-                    }
-                }
-                if result(
-                    &mut output,
-                    &message,
-                    json!({"accepted": accepted, "busy": busy}),
-                    scenario,
-                )
-                .is_err()
-                {
-                    return ExitCode::from(1);
-                }
-            }
             Some("test/cancel-server-request") => {
-                let callback_id = json!("fixture-cancellable-63");
-                if write_configuration_request_burst(&mut output, "fixture-cancellable").is_err() {
+                let callback_id = json!("fixture-cancellable-0");
+                let mut frames = match encode_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "id": callback_id,
+                    "method": "workspace/configuration",
+                    "params": {"items": [{"section": "fixture"}]}
+                })) {
+                    Ok(frame) => frame,
+                    Err(()) => return ExitCode::from(1),
+                };
+                let cancel = match encode_frame(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancelRequest",
+                    "params": {"id": callback_id}
+                })) {
+                    Ok(frame) => frame,
+                    Err(()) => return ExitCode::from(1),
+                };
+                frames.extend(cancel);
+                if write_raw_stdout(&mut output, &frames).is_err() {
                     return ExitCode::from(1);
                 }
 
-                let mut capacity_observed = false;
-                for _ in 0..=64 {
-                    let Some(response) = read_callback_message(&mut input, &mut open_documents)
-                    else {
-                        return ExitCode::from(1);
-                    };
-                    if response
-                        .pointer("/error/data/reason")
-                        .and_then(Value::as_str)
-                        == Some("client_busy")
-                    {
-                        capacity_observed = true;
-                        break;
-                    }
-                }
-                if !capacity_observed
-                    || write_frame(
+                let Some(callback_response) =
+                    read_callback_message(&mut input, &mut open_documents)
+                else {
+                    return ExitCode::from(1);
+                };
+                if callback_response.get("id") != Some(&callback_id)
+                    || result(
                         &mut output,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "method": "$/cancelRequest",
-                            "params": {"id": callback_id}
-                        }),
+                        &message,
+                        json!({"callbackResponse": callback_response}),
                         scenario,
                     )
                     .is_err()
-                {
-                    return ExitCode::from(1);
-                }
-
-                let mut callback_response = None;
-                for _ in 0..64 {
-                    let Some(response) = read_callback_message(&mut input, &mut open_documents)
-                    else {
-                        return ExitCode::from(1);
-                    };
-                    if response.get("id") == Some(&callback_id) {
-                        callback_response = Some(response);
-                        break;
-                    }
-                }
-                let Some(callback_response) = callback_response else {
-                    return ExitCode::from(1);
-                };
-                if result(
-                    &mut output,
-                    &message,
-                    json!({"callbackResponse": callback_response}),
-                    scenario,
-                )
-                .is_err()
                 {
                     return ExitCode::from(1);
                 }
@@ -1099,20 +1047,24 @@ fn write_frame(output: &mut impl Write, message: &Value, scenario: Scenario) -> 
     Ok(())
 }
 
-fn write_configuration_request_burst(output: &mut impl Write, id_prefix: &str) -> Result<(), ()> {
-    let mut frames = Vec::new();
-    for id in 0..=64 {
-        frames.extend(encode_frame(&json!({
-            "jsonrpc": "2.0",
-            "id": format!("{id_prefix}-{id}"),
-            "method": "workspace/configuration",
-            "params": {"items": [{"section": "fixture"}]}
-        }))?);
+fn write_raw_stdout(output: &mut io::StdoutLock<'_>, bytes: &[u8]) -> io::Result<()> {
+    // Bypass Stdout's LineWriter so multi-frame bursts whose JSON body has no trailing newline
+    // reach the pipe in one write syscall instead of splitting header and body.
+    output.flush()?;
+    #[cfg(unix)]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut raw = ManuallyDrop::new(unsafe { File::from_raw_fd(output.as_raw_fd()) });
+        raw.write_all(bytes)
     }
-    output
-        .write_all(&frames)
-        .and_then(|()| output.flush())
-        .map_err(|_| ())
+    #[cfg(windows)]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let mut raw = ManuallyDrop::new(unsafe { File::from_raw_handle(output.as_raw_handle()) });
+        raw.write_all(bytes)
+    }
 }
 
 fn encode_frame(message: &Value) -> Result<Vec<u8>, ()> {

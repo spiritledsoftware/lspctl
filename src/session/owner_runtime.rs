@@ -128,7 +128,90 @@ impl ServerRequestId {
 }
 
 struct PendingServerRequest {
+    sequence: u64,
     message: Value,
+}
+
+enum ServerRequestEnqueue {
+    Queued,
+    ImmediateResponse(Value),
+}
+
+#[derive(Default)]
+struct ServerRequestQueue {
+    next_sequence: u64,
+    pending: BTreeMap<ServerRequestId, PendingServerRequest>,
+    processing: BTreeSet<ServerRequestId>,
+    order: VecDeque<(u64, ServerRequestId)>,
+}
+
+impl ServerRequestQueue {
+    fn enqueue(&mut self, message: Value) -> Result<ServerRequestEnqueue, String> {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let Some(key) = ServerRequestId::from_value(&id) else {
+            return Ok(ServerRequestEnqueue::ImmediateResponse(json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid server request identifier",
+                None,
+            )));
+        };
+        if self.pending.contains_key(&key) || self.processing.contains(&key) {
+            return Err("The server reused an active request identifier".to_owned());
+        }
+        if self.pending.len() + self.processing.len() >= SERVER_REQUEST_LIMIT {
+            return Ok(ServerRequestEnqueue::ImmediateResponse(json_rpc_error(
+                id,
+                -32803,
+                "Client busy",
+                Some(json!({"reason": "client_busy", "limit": SERVER_REQUEST_LIMIT})),
+            )));
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.order.push_back((sequence, key.clone()));
+        self.pending
+            .insert(key, PendingServerRequest { sequence, message });
+        Ok(ServerRequestEnqueue::Queued)
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn pop_next_for_processing(&mut self) -> Option<(ServerRequestId, PendingServerRequest)> {
+        while let Some((sequence, key)) = self.order.pop_front() {
+            if self
+                .pending
+                .get(&key)
+                .is_some_and(|pending| pending.sequence == sequence)
+                && let Some(pending) = self.pending.remove(&key)
+            {
+                self.processing.insert(key.clone());
+                return Some((key, pending));
+            }
+            // A cancelled request leaves a sequence-tagged tombstone so cancellation
+            // never needs an O(n) queue scan and later ID reuse cannot alias it.
+        }
+        None
+    }
+
+    fn finish_processing(&mut self, key: &ServerRequestId) {
+        self.processing.remove(key);
+    }
+
+    fn cancel(&mut self, key: &ServerRequestId) -> Option<Value> {
+        let pending = self.pending.remove(key)?;
+        if self.pending.is_empty() {
+            self.order.clear();
+        }
+        Some(json_rpc_error(
+            pending.message.get("id").cloned().unwrap_or(Value::Null),
+            -32800,
+            "Request cancelled",
+            None,
+        ))
+    }
 }
 
 struct ReaderQuiescenceRequest {
@@ -153,9 +236,7 @@ struct LspRuntime {
     diagnostics: DiagnosticCache,
     documents: DocumentStore,
     progress: BTreeMap<String, Value>,
-    server_requests: BTreeMap<ServerRequestId, PendingServerRequest>,
-    processing_server_requests: BTreeSet<ServerRequestId>,
-    server_request_order: VecDeque<ServerRequestId>,
+    server_requests: ServerRequestQueue,
     settings: Value,
     workspace_uri: String,
     workspace_path: PathBuf,
@@ -177,7 +258,7 @@ struct LspRuntime {
 pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
     let settings = read_launch_settings(&bootstrap.launch_path)?;
     let _ = fs::remove_file(&bootstrap.launch_path);
-    let owner_lock = acquire_owner_lock(&bootstrap.owner_lock_path)?;
+    let mut owner_lock = Some(acquire_owner_lock(&bootstrap.owner_lock_path)?);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let started_at = now_rfc3339();
     let mut endpoint = OwnerEndpoint {
@@ -275,6 +356,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             && let Some(pending) = pending_stop.take()
         {
             lsp.graceful_shutdown().await;
+            retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
             let result = stop_result(&bootstrap.owner_generation, false);
             let _ = pending
                 .response
@@ -339,6 +421,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                                 request_cancelled("force_stop"),
                             ).await;
                             lsp.process.terminate_process_tree(Duration::ZERO).await;
+                            retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
                             let result = stop_result(&bootstrap.owner_generation, true);
                             if let Some(graceful) = pending_stop.take() {
                                 let _ = graceful.response.send(OwnerResponse::success(
@@ -610,9 +693,21 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         request_cancelled("owner_stopped"),
     )
     .await;
-    let _ = fs::remove_file(&bootstrap.endpoint_path);
-    drop(owner_lock);
+    retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
     Ok(())
+}
+
+fn retire_owner_endpoint(endpoint_path: &Path, owner_lock: &mut Option<fs::File>) {
+    if let Some(lock) = owner_lock.take() {
+        let _ = fs::remove_file(endpoint_path);
+        drop(lock);
+    }
+}
+
+fn resume_reader_pump(reader_resume: oneshot::Sender<()>) -> Result<(), String> {
+    reader_resume
+        .send(())
+        .map_err(|_| "The LSP reader pump stopped before resuming".to_owned())
 }
 
 impl LspRuntime {
@@ -687,9 +782,7 @@ impl LspRuntime {
                 settings.max_total_text_bytes,
             ),
             progress: BTreeMap::new(),
-            server_requests: BTreeMap::new(),
-            processing_server_requests: BTreeSet::new(),
-            server_request_order: VecDeque::new(),
+            server_requests: ServerRequestQueue::default(),
             settings: settings.settings.clone(),
             workspace_uri: bootstrap.workspace_uri.clone(),
             workspace_path: bootstrap.workspace_path.clone(),
@@ -1157,43 +1250,26 @@ impl LspRuntime {
         active: &mut BTreeMap<i64, ActiveQuery>,
         deadline: TokioInstant,
     ) -> Result<(), String> {
-        let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let Some(key) = ServerRequestId::from_value(&id) else {
-            let response = json_rpc_error(
-                Value::Null,
-                -32600,
-                "Invalid server request identifier",
-                None,
-            );
-            return self
-                .write_server_response(&response, active, deadline)
-                .await;
-        };
-        if self.server_requests.contains_key(&key) || self.processing_server_requests.contains(&key)
-        {
-            return Err("The server reused an active request identifier".to_owned());
+        match self.server_requests.enqueue(message)? {
+            ServerRequestEnqueue::Queued => Ok(()),
+            ServerRequestEnqueue::ImmediateResponse(response) => {
+                self.write_server_response(&response, active, deadline)
+                    .await
+            }
         }
-        if self.server_requests.len() + self.processing_server_requests.len()
-            >= SERVER_REQUEST_LIMIT
-        {
-            let response = json_rpc_error(
-                id,
-                -32803,
-                "Client busy",
-                Some(json!({"reason": "client_busy", "limit": SERVER_REQUEST_LIMIT})),
-            );
-            return self
-                .write_server_response(&response, active, deadline)
-                .await;
-        }
-        self.server_request_order.push_back(key.clone());
-        self.server_requests
-            .insert(key, PendingServerRequest { message });
-        Ok(())
     }
 
     fn has_pending_server_requests(&self) -> bool {
-        !self.server_request_order.is_empty()
+        self.server_requests.has_pending()
+    }
+
+    async fn drain_and_resume_reader_frames(
+        &mut self,
+        active: &mut BTreeMap<i64, ActiveQuery>,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        let reader_resume = self.drain_reader_frames(active, deadline).await?;
+        resume_reader_pump(reader_resume)
     }
 
     async fn process_next_server_request(
@@ -1202,30 +1278,22 @@ impl LspRuntime {
         drain_frames: bool,
         deadline: TokioInstant,
     ) -> Result<(), String> {
-        let Some(key) = self.server_request_order.pop_front() else {
+        if drain_frames {
+            self.drain_and_resume_reader_frames(active, deadline)
+                .await?;
+        }
+        let Some((key, pending)) = self.server_requests.pop_next_for_processing() else {
             return Ok(());
         };
-        let Some(pending) = self.server_requests.remove(&key) else {
-            // A cancelled request leaves an order tombstone so cancellation
-            // never needs an O(n) queue scan.
-            return Ok(());
-        };
-        self.processing_server_requests.insert(key.clone());
         let response = if pending.message["method"] == "workspace/applyEdit" {
             self.handle_apply_edit_callback(&pending.message, active, deadline)
                 .await
         } else {
             self.route_server_request(pending.message).await
         };
-        let reader_resume = if drain_frames {
-            Some(self.drain_reader_frames(active, deadline).await?)
-        } else {
-            None
-        };
-        if let Some(reader_resume) = reader_resume {
-            reader_resume
-                .send(())
-                .map_err(|_| "The LSP reader pump stopped before resuming".to_owned())?;
+        if drain_frames {
+            self.drain_and_resume_reader_frames(active, deadline)
+                .await?;
         }
         self.write_server_response(&response, active, deadline)
             .await?;
@@ -1234,11 +1302,9 @@ impl LspRuntime {
         } else {
             None
         };
-        self.processing_server_requests.remove(&key);
+        self.server_requests.finish_processing(&key);
         if let Some(reader_resume) = reader_resume {
-            reader_resume
-                .send(())
-                .map_err(|_| "The LSP reader pump stopped before resuming".to_owned())?;
+            resume_reader_pump(reader_resume)?;
         }
         Ok(())
     }
@@ -1316,7 +1382,7 @@ impl LspRuntime {
         let Some(key) = ServerRequestId::from_value(id) else {
             return Ok(());
         };
-        let Some(pending) = self.server_requests.remove(&key) else {
+        let Some(response) = self.server_requests.cancel(&key) else {
             self.log.push(
                 "server_request_cancellation",
                 "debug",
@@ -1324,12 +1390,6 @@ impl LspRuntime {
             );
             return Ok(());
         };
-        let response = json_rpc_error(
-            pending.message.get("id").cloned().unwrap_or(Value::Null),
-            -32800,
-            "Request cancelled",
-            None,
-        );
         self.write_server_response(&response, active, deadline)
             .await
     }
@@ -2158,6 +2218,7 @@ impl LspRuntime {
         }
 
         if self.fatal_transport_failure.is_some() || !self.writer.is_reusable() {
+            self.process.terminate_process_tree(Duration::ZERO).await;
             return;
         }
         let id = self.next_request_id;
@@ -3388,5 +3449,87 @@ mod tests {
         })
         .await
         .expect("authenticated Query test watchdog");
+    }
+
+    #[test]
+    fn server_request_queue_bounds_duplicates_and_cancels_deterministically() {
+        let mut queue = ServerRequestQueue::default();
+        let make_request = |id: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "workspace/configuration",
+                "params": {"items": [{"section": "fixture"}]}
+            })
+        };
+
+        for index in 0..SERVER_REQUEST_LIMIT {
+            assert!(matches!(
+                queue.enqueue(make_request(&format!("cb-{index}"))).unwrap(),
+                ServerRequestEnqueue::Queued
+            ));
+        }
+
+        // Duplicate while pending is a protocol violation.
+        assert!(queue.enqueue(make_request("cb-0")).is_err());
+
+        // 65th concurrent request is rejected with client_busy.
+        let ServerRequestEnqueue::ImmediateResponse(busy) =
+            queue.enqueue(make_request("cb-overflow")).unwrap()
+        else {
+            panic!("65th request must receive client_busy");
+        };
+        assert_eq!(busy["id"], "cb-overflow");
+        assert_eq!(busy["error"]["code"], -32803);
+        assert_eq!(busy["error"]["data"]["reason"], "client_busy");
+        assert_eq!(busy["error"]["data"]["limit"], SERVER_REQUEST_LIMIT);
+
+        // Moving one request into processing still counts against the limit and duplicate check.
+        let (first_key, first_pending) = queue
+            .pop_next_for_processing()
+            .expect("first queued request");
+        assert_eq!(first_pending.message["id"], "cb-0");
+        assert!(queue.enqueue(make_request("cb-0")).is_err());
+        let ServerRequestEnqueue::ImmediateResponse(overflow_processing) = queue
+            .enqueue(make_request("cb-overflow-processing"))
+            .unwrap()
+        else {
+            panic!("processing request still consumes capacity");
+        };
+        assert_eq!(overflow_processing["error"]["code"], -32803);
+        // Late cancellation for an already-processing request is ignored.
+        assert!(queue.cancel(&first_key).is_none());
+
+        // Cancelling a pending request emits -32800 and frees its slot immediately.
+        let cb1_key = ServerRequestId::from_value(&json!("cb-1")).unwrap();
+        let cancelled = queue
+            .cancel(&cb1_key)
+            .expect("pending request must be cancelled");
+        assert_eq!(cancelled["id"], "cb-1");
+        assert_eq!(cancelled["error"]["code"], -32800);
+
+        // Reusing a cancelled ID before its tombstone is popped preserves FIFO order.
+        assert!(matches!(
+            queue.enqueue(make_request("cb-1")).unwrap(),
+            ServerRequestEnqueue::Queued
+        ));
+
+        // Popping skips the stale tombstone for cb-1 and returns cb-2 next.
+        let (second_key, second_pending) = queue
+            .pop_next_for_processing()
+            .expect("next live queued request");
+        assert_eq!(second_pending.message["id"], "cb-2");
+        queue.finish_processing(&first_key);
+        queue.finish_processing(&second_key);
+
+        // Drain the rest: cb-3..cb-63 followed by the re-enqueued cb-1 at the tail (62 total).
+        let mut drained = Vec::new();
+        while let Some((key, pending)) = queue.pop_next_for_processing() {
+            drained.push(pending.message["id"].as_str().unwrap().to_owned());
+            queue.finish_processing(&key);
+        }
+        assert_eq!(drained.len(), SERVER_REQUEST_LIMIT - 2);
+        assert_eq!(drained.last().map(String::as_str), Some("cb-1"));
+        assert!(!queue.has_pending());
     }
 }
