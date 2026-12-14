@@ -529,11 +529,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     Err(()) => return ExitCode::from(1),
                 };
                 frames.extend(cancel);
-                if output
-                    .write_all(&frames)
-                    .and_then(|()| output.flush())
-                    .is_err()
-                {
+                if write_raw_stdout(&mut output, &frames).is_err() {
                     return ExitCode::from(1);
                 }
 
@@ -1049,6 +1045,26 @@ fn write_frame(output: &mut impl Write, message: &Value, scenario: Scenario) -> 
         output.flush().map_err(|_| ())?;
     }
     Ok(())
+}
+
+fn write_raw_stdout(output: &mut io::StdoutLock<'_>, bytes: &[u8]) -> io::Result<()> {
+    // Bypass Stdout's LineWriter so multi-frame bursts whose JSON body has no trailing newline
+    // reach the pipe in one write syscall instead of splitting header and body.
+    output.flush()?;
+    #[cfg(unix)]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let mut raw = ManuallyDrop::new(unsafe { File::from_raw_fd(output.as_raw_fd()) });
+        raw.write_all(bytes)
+    }
+    #[cfg(windows)]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let mut raw = ManuallyDrop::new(unsafe { File::from_raw_handle(output.as_raw_handle()) });
+        raw.write_all(bytes)
+    }
 }
 
 fn encode_frame(message: &Value) -> Result<Vec<u8>, ()> {
