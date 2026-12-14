@@ -93,6 +93,7 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - name: Build, audit floor, and smoke archive
+        shell: bash
         run: |
           set -euo pipefail
           COMMIT=$(git rev-parse HEAD)
@@ -134,10 +135,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       RUSTUP_TOOLCHAIN: stable
+      MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
+      RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
       - uses: ilammy/msvc-dev-cmd@v1
         if: contains(matrix.target, 'windows')
       - name: Install stable Rust
@@ -163,17 +169,12 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
       - name: Build and verify archive
-        env:
-          MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
-          RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
         run: python scripts/release/package.py --target ${{ matrix.target }} --commit ${{ steps.meta.outputs.commit }} --output-dir dist
       - name: Audit runtime floor
         run: python scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/${{ matrix.binary }} --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
       - name: Build fake server fixture
         env:
           LSPCTL_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
-          MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
-          RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
         run: cargo build --locked --release --target ${{ matrix.target }} --features fake-server --bin lspctl-fake-server
       - name: Smoke extracted archive
         run: python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/${{ matrix.target }}/release/${{ matrix.fake }} --target ${{ matrix.target }} --output dist/floor-smoke-${{ matrix.target }}.json
@@ -202,6 +203,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: publish-stable
+          cache-targets: false
       - uses: actions/download-artifact@v8
         with:
           pattern: lspctl-*

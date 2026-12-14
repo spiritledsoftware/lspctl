@@ -29,19 +29,23 @@ jobs:
             runner: ubuntu-latest
             toolchain: stable
             primary: true
+            components: "--component rustfmt --component clippy"
           - name: ubuntu-latest
             runner: ubuntu-latest
             toolchain: "1.89"
             primary: false
+            components: ""
           # Keep the check name as macos-latest to match the main branch ruleset.
           - name: macos-latest
             runner: blacksmith-6vcpu-macos-latest
             toolchain: stable
             primary: false
+            components: "--component clippy"
           - name: windows-latest
             runner: windows-latest
             toolchain: stable
             primary: false
+            components: "--component clippy"
     runs-on: ${{ matrix.runner }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
@@ -49,14 +53,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         shell: bash
-        run: |
-          if [ "${{ matrix.primary }}" = "true" ]; then
-            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component rustfmt --component clippy
-          elif [ "${{ matrix.toolchain }}" = "stable" ]; then
-            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal --component clippy
-          else
-            rustup toolchain install "${{ matrix.toolchain }}" --profile minimal
-          fi
+        run: rustup toolchain install "${{ matrix.toolchain }}" --profile minimal ${{ matrix.components }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}-${{ matrix.toolchain }}
