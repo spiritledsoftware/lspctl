@@ -1,7 +1,7 @@
 # Release acceptance
 
-The CI matrix runs current stable on Ubuntu, macOS (Blacksmith Apple Silicon
-runners), and Windows, plus Rust 1.89 MSRV tests on Ubuntu. Stable cells run
+The CI matrix runs current stable on Ubuntu, macOS (GitHub-hosted Apple Silicon
+runners, gated to Rust/release-surface PRs and manual dispatch), and Windows, plus Rust 1.89 MSRV tests on Ubuntu. Stable cells run
 Clippy with warnings denied, tests with `--features fake-server`, and release
 archive scaffolding checks; the primary Ubuntu stable cell also checks
 formatting, that `lspctl schema --full` matches the checked contract assets,
@@ -28,7 +28,7 @@ a checksum and skill/schema digests derived from the verified
 
 `release.yml` validates release gates and dependencies, builds the companion
 skill ZIP, and builds and smokes all five supported targets across Linux, macOS
-(Blacksmith Apple Silicon runners), and Windows in parallel. Linux builds and
+(a single GitHub-hosted `macos-15` Apple Silicon runner), and Windows in parallel. Linux builds and
 smokes inside architecture-native manylinux 2.28 containers; macOS builds both
 `aarch64-apple-darwin` and `x86_64-apple-darwin` with a 12.0 deployment target
 (smoking `x86_64-apple-darwin` under Rosetta 2); Windows uses the MSVC target.

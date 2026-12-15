@@ -111,32 +111,58 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  archive-native:
-    name: ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: blacksmith-6vcpu-macos-15
-            target: x86_64-apple-darwin
-            extension: tar.gz
-            binary: lspctl
-            fake: lspctl-fake-server
-          - runner: blacksmith-6vcpu-macos-15
-            target: aarch64-apple-darwin
-            extension: tar.gz
-            binary: lspctl
-            fake: lspctl-fake-server
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            extension: zip
-            binary: lspctl.exe
-            fake: lspctl-fake-server.exe
-    runs-on: ${{ matrix.runner }}
+  archive-macos:
+    name: macOS (aarch64 + x86_64)
+    runs-on: macos-15
     env:
       RUSTUP_TOOLCHAIN: stable
-      MACOSX_DEPLOYMENT_TARGET: ${{ contains(matrix.target, 'apple-darwin') && '12.0' || '' }}
-      RUSTFLAGS: ${{ contains(matrix.target, 'windows-msvc') && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Install stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - name: Ensure Rosetta 2 for x86_64 smoke
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            softwareupdate --install-rosetta --agree-to-license
+            arch -x86_64 /usr/bin/true
+          fi
+      - name: Build, audit floor, and smoke macOS archives (aarch64 + x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse HEAD)
+          VERSION=$(cargo metadata --locked --no-deps --format-version=1 | jq -r '.packages[] | select(.name == "lspctl") | .version')
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            python3 scripts/release/package.py --target "${target}" --commit "${COMMIT}" --output-dir dist
+            python3 scripts/release/audit_runtime_floor.py --binary "target/${target}/release/lspctl" --target "${target}" --output "dist/floor-${target}.json"
+            LSPCTL_BUILD_COMMIT="${COMMIT}" cargo build --locked --release --target "${target}" --features fake-server --bin lspctl-fake-server
+            python3 scripts/release/floor_smoke.py --archive "dist/lspctl-v${VERSION}-${target}.tar.gz" --fake-server "target/${target}/release/lspctl-fake-server" --target "${target}" --output "dist/floor-smoke-${target}.json"
+          done
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/lspctl-v*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lspctl-macos
+          path: dist/
+          if-no-files-found: error
+
+  archive-windows:
+    name: x86_64-pc-windows-msvc
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
         with:
@@ -145,23 +171,14 @@ jobs:
         with:
           python-version: "3.13"
       - uses: ilammy/msvc-dev-cmd@v1
-        if: contains(matrix.target, 'windows')
       - name: Install stable Rust
         shell: bash
         run: |
           rustup toolchain install stable --profile minimal
-          rustup target add ${{ matrix.target }} --toolchain stable
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
-      - name: Ensure Rosetta 2 for x86_64 smoke
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: |
-          if [ "$(uname -m)" = "arm64" ] && ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
-            softwareupdate --install-rosetta --agree-to-license
-            arch -x86_64 /usr/bin/true
-          fi
+          key: release-x86_64-pc-windows-msvc
       - name: Resolve checked-out commit and version
         id: meta
         shell: bash
@@ -169,27 +186,27 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" >> "$GITHUB_OUTPUT"
       - name: Build and verify archive
-        run: python scripts/release/package.py --target ${{ matrix.target }} --commit ${{ steps.meta.outputs.commit }} --output-dir dist
+        run: python scripts/release/package.py --target x86_64-pc-windows-msvc --commit ${{ steps.meta.outputs.commit }} --output-dir dist
       - name: Audit runtime floor
-        run: python scripts/release/audit_runtime_floor.py --binary target/${{ matrix.target }}/release/${{ matrix.binary }} --target ${{ matrix.target }} --output dist/floor-${{ matrix.target }}.json
+        run: python scripts/release/audit_runtime_floor.py --binary target/x86_64-pc-windows-msvc/release/lspctl.exe --target x86_64-pc-windows-msvc --output dist/floor-x86_64-pc-windows-msvc.json
       - name: Build fake server fixture
         env:
           LSPCTL_BUILD_COMMIT: ${{ steps.meta.outputs.commit }}
-        run: cargo build --locked --release --target ${{ matrix.target }} --features fake-server --bin lspctl-fake-server
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --features fake-server --bin lspctl-fake-server
       - name: Smoke extracted archive
-        run: python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.${{ matrix.extension }}" --fake-server target/${{ matrix.target }}/release/${{ matrix.fake }} --target ${{ matrix.target }} --output dist/floor-smoke-${{ matrix.target }}.json
+        run: python scripts/release/floor_smoke.py --archive "dist/lspctl-v${{ steps.meta.outputs.version }}-x86_64-pc-windows-msvc.zip" --fake-server target/x86_64-pc-windows-msvc/release/lspctl-fake-server.exe --target x86_64-pc-windows-msvc --output dist/floor-smoke-x86_64-pc-windows-msvc.json
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: dist/lspctl-v*.${{ matrix.extension }}
+          subject-path: dist/lspctl-v*.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: lspctl-${{ matrix.target }}
+          name: lspctl-x86_64-pc-windows-msvc
           path: dist/
           if-no-files-found: error
 
   publish:
     if: inputs.tag != ''
-    needs: [checks-and-skill, archive-linux, archive-native]
+    needs: [checks-and-skill, archive-linux, archive-macos, archive-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
