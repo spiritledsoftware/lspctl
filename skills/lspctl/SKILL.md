@@ -11,7 +11,9 @@ Use `lspctl` for semantic code navigation and language-server-proposed changes.
 
 Keep one canonical Workspace root and named server across related calls. Named
 source positions are zero-based Unicode-scalar coordinates. Point at the first
-character of the identifier, rather than indentation or punctuation.
+character of the identifier, rather than indentation or punctuation. Returned
+LSP positions use `context.resultPositionEncoding` (often UTF-16); never copy a
+returned `character` into `--column` without converting.
 
 ```sh
 lspctl definition --workspace . --server rust \
@@ -24,9 +26,13 @@ Use a named Query instead of textual search when the task asks about symbol
 identity. Read [QUERYING.md](QUERYING.md) for paging, diagnostics, raw methods,
 or protocol tracing.
 
-If syntax is uncertain, run `lspctl help <command path>`. Use `lspctl schema`
-only when implementing an integration that must validate the exact JSON
-contract.
+Every command—including `lspctl --help`, `lspctl help`, and errors—emits one
+compact (minified) JSON envelope on stdout (pipe through `jq` for visual
+inspection). `-h` and `-V` are rejected, and `--help` is only an alias at the
+root or on command groups (for example, `lspctl session --help`). For any leaf
+command, run `lspctl help <command path>` (for example,
+`lspctl help definition`). Use `lspctl schema` only when implementing an
+integration that must validate the exact JSON contract.
 
 ## Rename through one guarded workflow
 
