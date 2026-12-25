@@ -4,3 +4,4 @@ __pycache__/
 .env
 /scripts/demo-video/node_modules/
 /scripts/demo-video/out/
+offrig.local.toml
