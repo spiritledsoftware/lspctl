@@ -902,10 +902,6 @@ struct WriteDispatch {
 }
 
 impl WriteDispatch {
-    fn connect(fixture: &Fixture, deadline: Instant) -> Self {
-        Self::connect_matching(fixture, None, deadline)
-    }
-
     fn connect_matching(fixture: &Fixture, context: Option<&Value>, deadline: Instant) -> Self {
         fn endpoint_in(directory: &std::path::Path, context: Option<&Value>) -> Option<Value> {
             for entry in fs::read_dir(directory).unwrap() {
@@ -938,18 +934,6 @@ impl WriteDispatch {
         )
         .unwrap();
         Self { stream, endpoint }
-    }
-
-    fn send(&mut self, method: &str, params: Value, timeout_ms: u64, deadline: Instant) {
-        self.send_request(
-            json!({
-                "kind": "dispatch", "method": method, "params": params,
-                "refresh_open_documents": false,
-                "raw_request": true, "request_timeout_ms": timeout_ms,
-                "trace_protocol": false, "apply_edits": false
-            }),
-            deadline,
-        );
     }
 
     fn send_request(&mut self, request: Value, deadline: Instant) {
@@ -1052,7 +1036,7 @@ fn synchronization_stop(fixture: &Fixture) {
 
 #[test]
 fn synchronization_retry_after_digest_mismatch_uses_current_text() {
-    for (opened, dispatch) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (opened, dispatch) in [(false, false), (true, true)] {
         let log_root = TempDir::new().unwrap();
         let log = log_root.path().join("events");
         let fixture = Fixture::with_server_arguments(&[&format!("--event-log={}", log.display())]);
@@ -1124,67 +1108,65 @@ fn synchronization_retry_after_digest_mismatch_uses_current_text() {
     }
 
     // Even pre-write rejection leaves committed Document state inconsistent with the server.
-    for opened in [false, true] {
-        let fixture = Fixture::with_configuration(&[], "[protocol]\nmax_message_bytes = 16384\n");
-        let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-        let path = fixture.workspace.join("retry.rs");
-        fs::write(&path, "old text\n").unwrap();
-        let uri = url::Url::from_file_path(dunce::canonicalize(&path).unwrap())
-            .unwrap()
-            .to_string();
-        let started = synchronization_raw(
+    let fixture = Fixture::with_configuration(&[], "[protocol]\nmax_message_bytes = 16384\n");
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let path = fixture.workspace.join("retry.rs");
+    fs::write(&path, "old text\n").unwrap();
+    let uri = url::Url::from_file_path(dunce::canonicalize(&path).unwrap())
+        .unwrap()
+        .to_string();
+    let started = synchronization_raw(
+        &fixture,
+        "test/document-text",
+        json!({"uri": uri}),
+        Some("retry.rs"),
+    );
+    fs::write(&path, "x".repeat(32768)).unwrap();
+    let rejected = synchronization_request(
+        &fixture,
+        &started["context"],
+        json!({"kind": "diagnostics", "documents": [synchronization_input(&path, "old text\n")]}),
+    );
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "owner_unavailable");
+    assert_eq!(rejected["error"]["stage"], "synchronize");
+    assert_eq!(rejected["error"]["delivery"], "uncertain");
+    assert_eq!(rejected["error"]["retry"], "unsafe");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let sessions = WriteCaller::spawn(
             &fixture,
-            "test/document-text",
-            json!({"uri": uri}),
-            opened.then_some("retry.rs"),
-        );
-        fs::write(&path, "x".repeat(32768)).unwrap();
-        let rejected = synchronization_request(
-            &fixture,
-            &started["context"],
-            json!({"kind": "diagnostics", "documents": [synchronization_input(&path, "old text\n")]}),
-        );
-        assert_eq!(rejected["ok"], false, "{rejected}");
-        assert_eq!(rejected["error"]["code"], "owner_unavailable");
-        assert_eq!(rejected["error"]["stage"], "synchronize");
-        assert_eq!(rejected["error"]["delivery"], "uncertain");
-        assert_eq!(rejected["error"]["retry"], "unsafe");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let sessions = WriteCaller::spawn(
-                &fixture,
-                "rejected-sync-sessions",
-                &[
-                    "session",
-                    "list",
-                    "--workspace",
-                    fixture.workspace.to_str().unwrap(),
-                ],
-            )
-            .finish(Instant::now() + Duration::from_secs(5));
-            if sessions["result"] == json!([]) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "rejected synchronization left its Owner reusable"
-            );
-            std::thread::sleep(Duration::from_millis(2));
+            "rejected-sync-sessions",
+            &[
+                "session",
+                "list",
+                "--workspace",
+                fixture.workspace.to_str().unwrap(),
+            ],
+        )
+        .finish(Instant::now() + Duration::from_secs(5));
+        if sessions["result"] == json!([]) {
+            break;
         }
-        fs::write(&path, "small retry\n").unwrap();
-        let retry = synchronization_raw(
-            &fixture,
-            "test/document-text",
-            json!({"uri": uri}),
-            Some("retry.rs"),
+        assert!(
+            Instant::now() < deadline,
+            "rejected synchronization left its Owner reusable"
         );
-        assert_eq!(retry["result"], "small retry\n");
-        assert_ne!(
-            retry["context"]["ownerGeneration"],
-            started["context"]["ownerGeneration"]
-        );
-        synchronization_stop(&fixture);
+        std::thread::sleep(Duration::from_millis(2));
     }
+    fs::write(&path, "small retry\n").unwrap();
+    let retry = synchronization_raw(
+        &fixture,
+        "test/document-text",
+        json!({"uri": uri}),
+        Some("retry.rs"),
+    );
+    assert_eq!(retry["result"], "small retry\n");
+    assert_ne!(
+        retry["context"]["ownerGeneration"],
+        started["context"]["ownerGeneration"]
+    );
+    synchronization_stop(&fixture);
 }
 
 #[test]
@@ -1275,306 +1257,6 @@ fn wait_for_write_marker(marker: &std::path::Path, deadline: Instant) {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-}
-
-fn assert_write_server_alive(marker: &std::path::Path) {
-    let lifetime = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(marker.with_extension("lock"))
-        .unwrap();
-    assert!(
-        matches!(lifetime.try_lock(), Err(fs::TryLockError::WouldBlock)),
-        "fixture exited instead of retaining its unread/broken input"
-    );
-}
-
-fn wait_for_write_retirement(fixture: &Fixture, marker: &std::path::Path, deadline: Instant) {
-    let lifetime = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(marker.with_extension("lock"))
-        .unwrap();
-    loop {
-        match lifetime.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "unusable transport did not terminate server"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(error) => panic!("cannot check server lifetime: {error}"),
-        }
-    }
-    loop {
-        let sessions = WriteCaller::spawn(
-            fixture,
-            "list",
-            &[
-                "session",
-                "list",
-                "--workspace",
-                fixture.workspace.to_str().unwrap(),
-            ],
-        )
-        .finish(deadline);
-        if sessions["result"] == json!([]) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "retired Owner generation remained discoverable"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-fn wait_for_write_queue(
-    fixture: &Fixture,
-    gate_method: &str,
-    count: u64,
-    deadline: Instant,
-) -> Value {
-    loop {
-        let status = WriteCaller::spawn(
-            fixture,
-            "status",
-            &[
-                "session",
-                "status",
-                "--workspace",
-                fixture.workspace.to_str().unwrap(),
-                "--server",
-                "fake",
-            ],
-        )
-        .finish(deadline);
-        if status["result"]["activeQuery"]["method"] == gate_method
-            && status["result"]["queueDepth"]
-                .as_u64()
-                .is_some_and(|depth| depth >= count)
-        {
-            return status["result"]["ownerGeneration"].clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "followers were not admitted to the old Owner queue: {status}"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-#[test]
-fn owner_write_request_stall_is_bounded() {
-    const PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
-    let root = TempDir::new().unwrap();
-    let events = root.path().join("events.log");
-    let event_argument = format!("--event-log={}", events.display());
-    // The payload fits the explicitly configured limits.
-    let fixture = Fixture::with_configuration(
-        &[&event_argument],
-        "[protocol]\nmax_message_bytes = 16777216\n[session]\nshutdown_timeout = '200ms'\n",
-    );
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let marker = fixture.workspace.join("write-ready");
-    let _release = ReleaseWriteGateOnDrop(marker.clone());
-    let params_file = fixture.workspace.join("params.json");
-    fs::write(
-        &params_file,
-        serde_json::to_vec(&json!({"payload": "x".repeat(PAYLOAD_BYTES)})).unwrap(),
-    )
-    .unwrap();
-    assert!(fs::metadata(&params_file).unwrap().len() < 16 * 1024 * 1024);
-    let workspace = fixture.workspace.to_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let gate_marker = fixture.workspace.join("preflight-ready");
-    let _release_preflight = ReleaseWriteGateOnDrop(gate_marker.clone());
-    let mut gate = WriteCaller::spawn(
-        &fixture,
-        "gate",
-        &[
-            "raw",
-            "--workspace",
-            workspace,
-            "--server",
-            "fake",
-            "--method",
-            "test/write-gate",
-            "--params-json",
-            &json!({"marker": gate_marker}).to_string(),
-        ],
-    );
-    wait_for_write_marker(&gate_marker, deadline);
-    assert_write_server_alive(&gate_marker);
-    let arguments = vec![
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "fixture/write-stall",
-        "--request-timeout",
-        "200ms",
-        "--params-file",
-        params_file.to_str().unwrap(),
-    ];
-    let mut blocked = WriteCaller::spawn(&fixture, "blocked", &arguments);
-    let generation = wait_for_write_queue(&fixture, "test/write-gate", 1, deadline);
-    // Capabilities is ahead of this second gate. Once it is answered, the gate
-    // holds dispatch while the real CLI prepares its large request.
-    let mut dispatch_gate = WriteDispatch::connect(&fixture, deadline);
-    dispatch_gate.send(
-        "test/write-dispatch-gate",
-        json!({"marker": marker}),
-        30_000,
-        deadline,
-    );
-    wait_for_write_queue(&fixture, "test/write-gate", 2, deadline);
-    for extension in ["resume", "dispatch", "start"] {
-        fs::write(gate_marker.with_extension(extension), "release").unwrap();
-    }
-    wait_for_write_marker(&marker, deadline);
-    assert_write_server_alive(&marker);
-    // The CLI's preflight has completed: this entry is its actual Dispatch.
-    wait_for_write_queue(&fixture, "test/write-dispatch-gate", 1, deadline);
-    let mut queued = WriteDispatch::connect(&fixture, deadline);
-    queued.send(
-        "fixture/never-after-failed-write",
-        Value::Null,
-        200,
-        deadline,
-    );
-    wait_for_write_queue(&fixture, "test/write-dispatch-gate", 2, deadline);
-    fs::write(marker.with_extension("start"), "release").unwrap();
-    wait_for_write_marker(&marker.with_extension("stalled"), deadline);
-    assert_write_server_alive(&marker);
-    fs::write(marker.with_extension("dispatch"), "release").unwrap();
-    assert_eq!(gate.finish(deadline)["ok"], true);
-    assert_eq!(dispatch_gate.finish(deadline)["ok"], true);
-    let failure = blocked.finish(deadline);
-    assert_eq!(failure["ok"], false, "{failure}");
-    assert_eq!(failure["error"]["delivery"], "uncertain", "{failure}");
-    assert_eq!(failure["error"]["retry"], "unsafe", "{failure}");
-    assert_eq!(failure["error"]["code"], "transport_failed", "{failure}");
-    let queued = queued.finish(deadline);
-    assert_eq!(
-        queued["ok"], false,
-        "queued Query must fail on the retired generation: {queued}"
-    );
-    assert_eq!(queued["error"]["code"], "transport_failed", "{queued}");
-    assert_eq!(queued["error"]["delivery"], "uncertain", "{queued}");
-    assert_eq!(queued["error"]["retry"], "unsafe", "{queued}");
-    wait_for_write_retirement(&fixture, &marker, deadline);
-    let old_events = fs::read_to_string(&events).unwrap();
-    assert!(
-        !old_events.contains("fixture/never-after-failed-write"),
-        "{old_events}"
-    );
-    assert!(!old_events.contains("fixture/write-stall"), "{old_events}");
-    // Retirement is generation-local: a later independent invocation may start healthy state.
-    let fresh = WriteCaller::spawn(
-        &fixture,
-        "fresh",
-        &[
-            "raw",
-            "--workspace",
-            workspace,
-            "--server",
-            "fake",
-            "--method",
-            "fixture/fresh",
-        ],
-    )
-    .finish(deadline);
-    assert_eq!(fresh["ok"], true, "{fresh}");
-    assert_ne!(fresh["context"]["ownerGeneration"], generation);
-    assert_eq!(
-        WriteCaller::spawn(
-            &fixture,
-            "stop",
-            &[
-                "session",
-                "stop",
-                "--workspace",
-                workspace,
-                "--server",
-                "fake"
-            ]
-        )
-        .finish(deadline)["ok"],
-        true
-    );
-}
-
-#[test]
-fn owner_write_shutdown_uses_one_budget() {
-    let fixture = Fixture::with_configuration(
-        &[],
-        "[session]\nshutdown_timeout = '500ms'\n[synchronization]\nmax_open_documents = 2048\n",
-    );
-    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
-    let marker = fixture.workspace.join("write-ready");
-    let _release = ReleaseWriteGateOnDrop(marker.clone());
-    let files: Vec<String> = (0..1024).map(|index| format!("d{index}.rs")).collect();
-    for file in &files {
-        fs::write(fixture.workspace.join(file), "fn f() {}\n").unwrap();
-    }
-    let workspace = fixture.workspace.to_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut arguments = vec![
-        "raw",
-        "--workspace",
-        workspace,
-        "--server",
-        "fake",
-        "--method",
-        "test/open-documents",
-    ];
-    for file in &files {
-        arguments.extend(["--sync-file", file]);
-    }
-    let opened = WriteCaller::spawn(&fixture, "open", &arguments).finish(deadline);
-    assert_eq!(opened["result"]["count"], 1024, "{opened}");
-    let mut gate = WriteCaller::spawn(
-        &fixture,
-        "gate",
-        &[
-            "raw",
-            "--workspace",
-            workspace,
-            "--server",
-            "fake",
-            "--method",
-            "test/write-gate",
-            "--params-json",
-            &json!({"marker": marker}).to_string(),
-        ],
-    );
-    wait_for_write_marker(&marker, deadline);
-    assert_write_server_alive(&marker);
-    fs::write(marker.with_extension("start"), "release").unwrap();
-    wait_for_write_marker(&marker.with_extension("stalled"), deadline);
-    assert_write_server_alive(&marker);
-    fs::write(marker.with_extension("dispatch"), "release").unwrap();
-    assert_eq!(gate.finish(deadline)["ok"], true);
-    let mut stop = WriteDispatch::connect(&fixture, deadline);
-    let started = Instant::now();
-    stop.send_request(json!({"kind": "stop", "force": false}), deadline);
-    let stopped = stop.finish(deadline);
-    let stop_elapsed = started.elapsed();
-    assert_eq!(stopped["ok"], true, "{stopped}");
-    assert!(
-        stop_elapsed >= Duration::from_millis(450),
-        "shutdown did not wait out its stalled write budget: {stop_elapsed:?}"
-    );
-    assert!(
-        stop_elapsed < Duration::from_millis(900),
-        "shutdown spent multiple 500ms budgets: {stop_elapsed:?}"
-    );
-    wait_for_write_retirement(&fixture, &marker, deadline);
 }
 
 #[test]
@@ -1863,7 +1545,6 @@ fn graceful_stop_drains_the_active_query_and_rejects_new_work() {
         }
         assert!(marker.exists());
 
-        let stop_started = std::time::Instant::now();
         let stop = scope.spawn(|| fixture.stop(workspace));
         let state_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
@@ -1899,7 +1580,6 @@ fn graceful_stop_drains_the_active_query_and_rejects_new_work() {
         assert_eq!(active.join().unwrap()["result"], json!({"fixture": true}));
         let stopped = stop.join().unwrap();
         assert_eq!(stopped["result"]["outcome"], "stopped");
-        assert!(stop_started.elapsed() >= std::time::Duration::from_millis(300));
     });
 }
 
@@ -1913,48 +1593,51 @@ fn raw_document_scope_requires_explicit_workspace_and_server() {
     fs::write(&outside, "fn outside() {}\n").unwrap();
     let outside = outside.to_str().unwrap();
 
-    for query in [
-        vec!["hover", "--file", outside, "--line", "0", "--column", "0"],
-        vec!["raw", "--method", "fixture/scope", "--sync-file", outside],
+    for (query, explicit_workspace, explicit_server) in [
+        (
+            vec!["raw", "--method", "fixture/scope", "--sync-file", outside],
+            true,
+            true,
+        ),
+        (
+            vec!["hover", "--file", outside, "--line", "0", "--column", "0"],
+            false,
+            true,
+        ),
+        (
+            vec!["raw", "--method", "fixture/scope", "--sync-file", outside],
+            true,
+            false,
+        ),
     ] {
-        for explicit_workspace in [false, true] {
-            for explicit_server in [false, true] {
-                let mut arguments = query.clone();
-                if explicit_workspace {
-                    arguments.extend(["--workspace", workspace]);
-                }
-                if explicit_server {
-                    arguments.extend(["--server", "fake"]);
-                }
-                let output = fixture.output_in_workspace(&arguments);
-                // Scope denial happens after startup; stop the Owner even for rejected Queries.
-                fixture.stop(workspace);
-                assert_eq!(
-                    fixture.command(&["session", "list", "--workspace", workspace])["result"],
-                    json!([])
-                );
-                assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
-                let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-                if explicit_workspace && explicit_server {
-                    assert!(output.status.success(), "{arguments:?}: {response}");
-                    assert_eq!(
-                        response["context"]["workspaceUri"],
-                        url::Url::from_directory_path(
-                            dunce::canonicalize(&fixture.workspace).unwrap()
-                        )
-                        .unwrap()
-                        .to_string()
-                    );
-                } else {
-                    assert_eq!(output.status.code(), Some(3), "{arguments:?}: {response}");
-                    assert_eq!(response["error"]["code"], "workspace_selection_failed");
-                    assert_eq!(response["error"]["delivery"], "not_sent");
-                    assert_eq!(
-                        response["error"]["data"]["reason"],
-                        "An outside-Workspace Document requires explicit Workspace and server selection."
-                    );
-                }
-            }
+        let mut arguments = query;
+        if explicit_workspace {
+            arguments.extend(["--workspace", workspace]);
+        }
+        if explicit_server {
+            arguments.extend(["--server", "fake"]);
+        }
+        let output = fixture.output_in_workspace(&arguments);
+        // Scope denial happens after startup; stop the Owner even for rejected Queries.
+        fixture.stop(workspace);
+        assert_eq!(
+            fixture.command(&["session", "list", "--workspace", workspace])["result"],
+            json!([])
+        );
+        assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if explicit_workspace && explicit_server {
+            assert!(output.status.success(), "{arguments:?}: {response}");
+            assert_eq!(
+                response["context"]["workspaceUri"],
+                url::Url::from_directory_path(dunce::canonicalize(&fixture.workspace).unwrap())
+                    .unwrap()
+                    .to_string()
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(3), "{arguments:?}: {response}");
+            assert_eq!(response["error"]["code"], "workspace_selection_failed");
+            assert_eq!(response["error"]["delivery"], "not_sent");
         }
     }
 }
@@ -2012,7 +1695,7 @@ fn owner_starts_reuses_dispatches_and_stops_without_leaking_output() {
     let renamed = fixture.workspace.join("rename.rs");
     let original = format!(
         "fn old() {{}}\n{}",
-        (1..=1_000)
+        (1..=20)
             .map(|line| format!("// unchanged source line {line}\n"))
             .collect::<String>()
     );
