@@ -22,6 +22,7 @@ jobs:
   changes:
     name: Detect changed surfaces
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       run_macos: ${{ steps.filter.outputs.run_macos }}
     steps:
@@ -72,28 +73,36 @@ jobs:
             runner: ubuntu-latest
             toolchain: stable
             primary: true
-            components: "--component rustfmt --component clippy"
+            components: rustfmt, clippy
+            tools: nextest, cargo-deny
           - name: ubuntu-latest
             runner: ubuntu-latest
             toolchain: "1.89"
             primary: false
             components: ""
+            tools: nextest
           - name: windows-latest
             runner: windows-latest
             toolchain: stable
             primary: false
-            components: "--component clippy"
+            components: clippy
+            tools: nextest
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust
-        shell: bash
-        run: rustup toolchain install "${{ matrix.toolchain }}" --profile minimal ${{ matrix.components }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: ${{ matrix.components }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}-${{ matrix.toolchain }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ matrix.tools }}
       - name: Format
         if: matrix.primary
         run: cargo fmt --all -- --check
@@ -101,19 +110,39 @@ jobs:
         if: matrix.toolchain == 'stable'
         run: cargo clippy --locked --all-targets --features fake-server -- -D warnings
       - name: Test
-        run: cargo test --locked --all-targets --features fake-server
-      - name: Check schema snapshot
+        run: cargo nextest run --profile ci --locked --all-targets --features fake-server
+      # The crate is bin-only (no lib target), so there are no doctests to run.
+      - name: Verify schema, stored state, release scaffolding, gates, and dependencies
         if: matrix.primary
-        run: python scripts/release/check_schema.py --binary target/debug/lspctl
-      - name: Check stored-state compatibility fixtures
-        if: matrix.primary
-        run: python scripts/release/check_stored_state.py
+        run: |
+          set -uo pipefail
+          logs="${RUNNER_TEMP}/verify"
+          mkdir -p "${logs}"
+          python scripts/release/check_schema.py --binary target/debug/lspctl >"${logs}/schema.log" 2>&1 & schema=$!
+          python scripts/release/check_stored_state.py >"${logs}/stored-state.log" 2>&1 & stored_state=$!
+          python tests/release_scripts.py >"${logs}/release-scripts.log" 2>&1 & release_scripts=$!
+          python scripts/release/check_gates.py >"${logs}/gates.log" 2>&1 & gates=$!
+          cargo deny check advisories bans licenses sources >"${logs}/dependencies.log" 2>&1 & dependencies=$!
+          status=0
+          verify() {
+            name="$1"; pid="$2"; log="$3"
+            echo "::group::${name}"
+            cat "${log}" || true
+            echo "::endgroup::"
+            if ! wait "${pid}"; then
+              echo "::error::${name} verification failed"
+              status=1
+            fi
+          }
+          verify "Schema snapshot" "${schema}" "${logs}/schema.log"
+          verify "Stored-state compatibility fixtures" "${stored_state}" "${logs}/stored-state.log"
+          verify "Release archive scaffolding" "${release_scripts}" "${logs}/release-scripts.log"
+          verify "Release-gate registry" "${gates}" "${logs}/gates.log"
+          verify "Advisories, bans, licenses, and sources" "${dependencies}" "${logs}/dependencies.log"
+          exit "${status}"
       - name: Test release archive scaffolding
-        if: matrix.toolchain == 'stable'
+        if: matrix.toolchain == 'stable' && !matrix.primary
         run: python tests/release_scripts.py
-      - name: Validate release-gate registry
-        if: matrix.primary
-        run: python scripts/release/check_gates.py
       - name: Package and install from locked source
         if: matrix.primary
         env:
@@ -127,30 +156,24 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run_macos == 'true'
     runs-on: macos-latest
+    timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust
-        shell: bash
-        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-latest-stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - name: Lint
         run: cargo clippy --locked --all-targets --features fake-server -- -D warnings
       - name: Test
-        run: cargo test --locked --all-targets --features fake-server
+        run: cargo nextest run --profile ci --locked --all-targets --features fake-server
       - name: Test release archive scaffolding
         run: python3 tests/release_scripts.py
-
-  dependency-review:
-    name: RustSec, license, and source review
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
-      - name: Check advisories, bans, licenses, and sources
-        run: cargo deny check advisories bans licenses sources

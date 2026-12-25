@@ -1,0 +1,12 @@
+[profile.ci]
+# Run every test even after a failure so one run shows every breakage.
+fail-fast = false
+# Warn on tests running past 30 s and terminate hung tests after 120 s
+# rather than letting a deadlocked LSP subprocess stall the job (the
+# 2026-11..12 audit showed macOS hangs past 20 minutes without this).
+slow-timeout = { period = "30s", terminate-after = 4 }
+# Give child processes (LSP servers spawned by tests) a moment to close
+# inherited handles cleanly after Drop before flagging a leak.
+leak-timeout = "2s"
+status-level = "pass"
+final-status-level = "slow"
