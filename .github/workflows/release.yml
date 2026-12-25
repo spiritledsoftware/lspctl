@@ -38,6 +38,7 @@ jobs:
   checks-and-skill:
     name: Gates, dependencies, and companion skill
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,6 +65,7 @@ jobs:
           name: lspctl-agent-skill
           path: dist/lspctl-agent-skill-v*.zip*
           if-no-files-found: error
+          compression-level: 0
 
   archive-linux:
     name: ${{ matrix.target }}
@@ -79,6 +81,7 @@ jobs:
             image: quay.io/pypa/manylinux_2_28_aarch64:latest
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -110,10 +113,12 @@ jobs:
           name: lspctl-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
+          compression-level: 0
 
   archive-macos:
     name: macOS (aarch64 + x86_64)
     runs-on: macos-15
+    timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: stable
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -156,10 +161,12 @@ jobs:
           name: lspctl-macos
           path: dist/
           if-no-files-found: error
+          compression-level: 0
 
   archive-windows:
     name: x86_64-pc-windows-msvc
     runs-on: windows-2022
+    timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: stable
       RUSTFLAGS: -C target-feature=+crt-static
@@ -167,9 +174,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
+      # windows-2022 ships Python 3.12 on PATH, which satisfies the
+      # scripts' tomllib requirement (Python 3.11+); no setup-python needed.
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install stable Rust
         shell: bash
@@ -203,11 +209,13 @@ jobs:
           name: lspctl-x86_64-pc-windows-msvc
           path: dist/
           if-no-files-found: error
+          compression-level: 0
 
   publish:
     if: inputs.tag != ''
     needs: [checks-and-skill, archive-linux, archive-macos, archive-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
