@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.6](https://github.com/spiritledsoftware/lspctl/compare/v0.1.5...v0.1.6) (2026-12-26)
+
+
+### Performance
+
+* **ci:** adopt nextest, fold cargo-deny into core, add timeouts and parallel verification ([#101](https://github.com/spiritledsoftware/lspctl/issues/101)) ([011cbbd](https://github.com/spiritledsoftware/lspctl/commit/011cbbdc04a0677fb9461710d6afd19385c80d8e))
+
+
+### Documentation
+
+* document CLI JSON contract and agent ergonomics ([#106](https://github.com/spiritledsoftware/lspctl/issues/106)) ([1df92d4](https://github.com/spiritledsoftware/lspctl/commit/1df92d43d833dcdfaa3e95a22ab8d7b5251c21fb))
+
 ## [0.1.5](https://github.com/spiritledsoftware/lspctl/compare/v0.1.4...v0.1.5) (2026-12-14)
 
 
