@@ -1,12 +1,15 @@
 # Release acceptance
 
-The CI matrix runs current stable on Ubuntu, macOS (GitHub-hosted Apple Silicon
-runners, gated to Rust/release-surface PRs and manual dispatch), and Windows, plus Rust 1.89 MSRV tests on Ubuntu. Stable cells run
-Clippy with warnings denied, tests with `--features fake-server`, and release
-archive scaffolding checks; the primary Ubuntu stable cell also checks
-formatting, that `lspctl schema --full` matches the checked contract assets,
-stored-state compatibility fixtures, `release-gates.json`, and locked Cargo
-packaging and source installation. `cargo deny` blocks RustSec vulnerabilities,
+The CI matrix runs current stable on Ubuntu, macOS (Blacksmith Apple Silicon
+`blacksmith-6vcpu-macos-latest` runners, gated behind `core` and limited to
+non-draft, non-bot Rust/release-surface PRs and manual dispatch), and Windows,
+plus Rust 1.89 MSRV tests on Ubuntu. Ubuntu and Windows stable cells run Clippy
+with warnings denied, tests with `--features fake-server`, and release archive
+scaffolding checks; macOS runs nextest (`--features fake-server`) and release
+archive scaffolding checks gated behind `core`. The primary Ubuntu stable cell
+also checks formatting, that `lspctl schema --full` matches the checked contract
+assets, stored-state compatibility fixtures, `release-gates.json`, and locked
+Cargo packaging and source installation. `cargo deny` blocks RustSec vulnerabilities,
 non-crates.io sources, and unreviewed licenses for the five release targets. See
 [dependency review](dependency-review.md).
 
@@ -28,7 +31,7 @@ a checksum and skill/schema digests derived from the verified
 
 `release.yml` validates release gates and dependencies, builds the companion
 skill ZIP, and builds and smokes all five supported targets across Linux, macOS
-(a single GitHub-hosted `macos-15` Apple Silicon runner), and Windows in parallel. Linux builds and
+(a single Blacksmith `blacksmith-6vcpu-macos-15` Apple Silicon runner), and Windows in parallel. Linux builds and
 smokes inside architecture-native manylinux 2.28 containers; macOS builds both
 `aarch64-apple-darwin` and `x86_64-apple-darwin` with a 12.0 deployment target
 (smoking `x86_64-apple-darwin` under Rosetta 2); Windows uses the MSVC target.
