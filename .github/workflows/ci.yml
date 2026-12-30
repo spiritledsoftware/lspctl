@@ -162,8 +162,8 @@ jobs:
     name: macos-latest / Rust stable
     needs: [changes, core]
     if: needs.changes.outputs.run_macos == 'true'
-    runs-on: blacksmith-6vcpu-macos-latest
-    timeout-minutes: 15
+    runs-on: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-6vcpu-macos-latest' || 'macos-15' }}
+    timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -175,7 +175,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: blacksmith-macos-stable
+          key: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'blacksmith')) && 'blacksmith-macos-stable' || 'gha-macos-stable' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
