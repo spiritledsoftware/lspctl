@@ -50,9 +50,7 @@ try {
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     $destination = Join-Path $installDir "lspctl.exe"
     Copy-Item -Force (Join-Path $temp "lspctl-v$version-$target\lspctl.exe") $destination
-    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        Unblock-File -Path $destination
-    }
+    Unblock-File -Path $destination
     Write-Output "Installed lspctl $version to $destination"
     Write-Output "Add $installDir to PATH to run lspctl."
 } finally {

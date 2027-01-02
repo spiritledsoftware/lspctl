@@ -667,7 +667,6 @@ dependencies = [
  "time",
  "tokio",
  "toml",
- "tower-service",
  "url",
  "which",
  "windows-sys 0.101.0",

@@ -15,9 +15,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::contract::{
-    INPUT_ERROR_EXIT_CODE, INTERNAL_ERROR_EXIT_CODE, contract_catalog, failure_envelope,
-    internal_error_envelope, invalid_arguments_envelope, schema_success_envelope,
-    version_success_envelope,
+    ContractFailure, INPUT_ERROR_EXIT_CODE, INTERNAL_ERROR_EXIT_CODE, command_flag_names,
+    contract_catalog, failure_envelope, internal_error_envelope, invalid_arguments_envelope,
+    schema_success_envelope, version_success_envelope,
 };
 
 pub(crate) struct ParsedInvocation {
@@ -112,12 +112,8 @@ fn dispatch_invocation(invocation: ParsedInvocation) -> ExitCode {
             emit_envelope(&version_success_envelope(), ExitCode::SUCCESS)
         }
         [command] if command == "schema" || command == "help" => {
-            let subject = invocation
-                .positionals
-                .iter()
-                .map(|value| value.to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            let full = invocation.options.contains_key("--full");
+            let subject = invocation.positionals_strings();
+            let full = invocation.has_option("--full");
             match schema_success_envelope(command, subject, full) {
                 Ok(envelope) => emit_envelope(&envelope, ExitCode::SUCCESS),
                 Err(message) => emit_envelope(
@@ -127,28 +123,12 @@ fn dispatch_invocation(invocation: ParsedInvocation) -> ExitCode {
             }
         }
         [group, ..] if group == "trust" => {
-            match crate::configuration::dispatch_trust_command(&invocation) {
-                Ok(envelope) => emit_envelope(&envelope, ExitCode::SUCCESS),
-                Err(failure) => {
-                    let exit_code = failure.exit_code;
-                    emit_envelope(
-                        &failure_envelope(invocation.command, &failure),
-                        ExitCode::from(exit_code),
-                    )
-                }
-            }
+            let result = crate::configuration::dispatch_trust_command(&invocation);
+            emit_command_result(invocation.command, result)
         }
         [group, ..] if group == "session" => {
-            match crate::session::dispatch_session_command(&invocation) {
-                Ok(envelope) => emit_envelope(&envelope, ExitCode::SUCCESS),
-                Err(failure) => {
-                    let exit_code = failure.exit_code;
-                    emit_envelope(
-                        &failure_envelope(invocation.command, &failure),
-                        ExitCode::from(exit_code),
-                    )
-                }
-            }
+            let result = crate::session::dispatch_session_command(&invocation);
+            emit_command_result(invocation.command, result)
         }
         [_] if crate::query::QueryCommand::from_path(invocation.command_path()).is_some() => {
             match crate::session::dispatch_owner_query_command(&invocation) {
@@ -163,16 +143,8 @@ fn dispatch_invocation(invocation: ParsedInvocation) -> ExitCode {
             }
         }
         [group, command] if group == "skill" && command == "install" => {
-            match crate::skill_install::install(&invocation) {
-                Ok(envelope) => emit_envelope(&envelope, ExitCode::SUCCESS),
-                Err(failure) => {
-                    let exit_code = failure.exit_code;
-                    emit_envelope(
-                        &failure_envelope(invocation.command, &failure),
-                        ExitCode::from(exit_code),
-                    )
-                }
-            }
+            let result = crate::skill_install::install(&invocation);
+            emit_command_result(invocation.command, result)
         }
         [group, ..] if matches!(group.as_str(), "preview" | "recovery" | "receipt" | "state") => {
             dispatch_mutation(invocation)
@@ -186,12 +158,17 @@ fn dispatch_invocation(invocation: ParsedInvocation) -> ExitCode {
 }
 
 fn dispatch_mutation(invocation: ParsedInvocation) -> ExitCode {
-    match crate::mutation::dispatch_mutation_command(&invocation) {
+    let result = crate::mutation::dispatch_mutation_command(&invocation);
+    emit_command_result(invocation.command, result)
+}
+
+fn emit_command_result(command: Vec<String>, result: Result<Value, ContractFailure>) -> ExitCode {
+    match result {
         Ok(envelope) => emit_envelope(&envelope, ExitCode::SUCCESS),
         Err(failure) => {
             let exit_code = failure.exit_code;
             emit_envelope(
-                &failure_envelope(invocation.command, &failure),
+                &failure_envelope(command, &failure),
                 ExitCode::from(exit_code),
             )
         }
@@ -243,7 +220,8 @@ fn build_leaf_command(command: &Value, catalog: &Value) -> Command {
         .filter_map(Value::as_str)
         .collect::<BTreeSet<_>>();
 
-    for flag in command_flag_names(command, catalog) {
+    let flags = command_flag_names(command, catalog);
+    for &flag in &flags {
         let definition = &catalog["options"][flag];
         let id = flag.to_owned();
         let mut argument = Arg::new(id.clone())
@@ -272,7 +250,7 @@ fn build_leaf_command(command: &Value, catalog: &Value) -> Command {
             .flatten()
             .filter_map(Value::as_str)
         {
-            if command_uses_flag(command, catalog, peer) {
+            if flags.contains(&peer) {
                 argument = argument.conflicts_with(peer.to_owned());
             }
         }
@@ -380,16 +358,18 @@ fn positional_value_parser(kind: &str) -> ValueParser {
     }
 }
 
+fn is_lowercase_hex(hex: &str, digits: usize) -> bool {
+    hex.len() == digits
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn prefixed_hex_parser(prefix: &'static str, digits: usize) -> ValueParser {
     ValueParser::new(move |value: &str| {
         value
             .strip_prefix(prefix)
-            .filter(|hex| {
-                hex.len() == digits
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
+            .filter(|hex| is_lowercase_hex(hex, digits))
             .map(|_| value.to_owned())
             .ok_or_else(|| {
                 format!("value must be {prefix} followed by {digits} lowercase hex digits")
@@ -402,23 +382,24 @@ fn one_of_prefixed_hex_parser(prefixes: &'static [&'static str]) -> ValueParser 
         prefixes
             .iter()
             .find_map(|prefix| value.strip_prefix(prefix))
-            .filter(|hex| {
-                hex.len() == 32
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
+            .filter(|hex| is_lowercase_hex(hex, 32))
             .map(|_| value.to_owned())
             .ok_or_else(|| "value is not a recognized lspctl state identifier".to_owned())
     })
 }
 
+pub(crate) fn duration_parts(value: &str) -> Option<(&str, u64)> {
+    if let Some(digits) = value.strip_suffix("ms") {
+        Some((digits, 1))
+    } else if let Some(digits) = value.strip_suffix('s') {
+        Some((digits, 1_000))
+    } else {
+        value.strip_suffix('m').map(|digits| (digits, 60_000))
+    }
+}
+
 fn valid_duration(value: &str) -> bool {
-    let digits = value
-        .strip_suffix("ms")
-        .or_else(|| value.strip_suffix('s'))
-        .or_else(|| value.strip_suffix('m'));
-    digits.is_some_and(|digits| {
+    duration_parts(value).is_some_and(|(digits, _)| {
         digits
             .as_bytes()
             .first()
@@ -437,40 +418,6 @@ pub(crate) fn valid_server_name(value: &str) -> bool {
             .bytes()
             .skip(1)
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
-fn command_flag_names<'a>(command: &'a Value, catalog: &'a Value) -> Vec<&'a str> {
-    let mut flags = Vec::new();
-    for option_set in command["optionSets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        flags.extend(
-            catalog["optionSets"][option_set]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str),
-        );
-    }
-    for key in ["requiredFlags", "optionalFlags"] {
-        flags.extend(
-            command[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str),
-        );
-    }
-    let mut seen = BTreeSet::new();
-    flags.retain(|flag| seen.insert(*flag));
-    flags
-}
-
-fn command_uses_flag(command: &Value, catalog: &Value, flag: &str) -> bool {
-    command_flag_names(command, catalog).contains(&flag)
 }
 
 fn parse_invocation(matches: ArgMatches) -> Result<ParsedInvocation, &'static str> {

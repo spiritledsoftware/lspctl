@@ -1292,13 +1292,11 @@ impl<'a> WorkspaceEditPlanner<'a> {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => {
-                    return Err(problem(
-                        "filesystem_capability_unavailable",
-                        "A Mutation path cannot be inspected.",
-                        Some(index),
-                        Some(&current),
-                        Some(json!({"reason": error.to_string()})),
-                    ));
+                    return Err(FileProblems {
+                        path: &current,
+                        index,
+                    }
+                    .capability("A Mutation path cannot be inspected.", &error));
                 }
             }
         }
@@ -1424,15 +1422,9 @@ impl<'a> WorkspaceEditPlanner<'a> {
         index: u64,
     ) -> Result<BTreeMap<String, ResourceKind>, WorkspaceEditProblem> {
         self.validate_existing_ancestors(path, index)?;
-        let unavailable = |error: std::io::Error| {
-            problem(
-                "filesystem_capability_unavailable",
-                "A directory cannot be enumerated.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
-            )
-        };
+        let fail = FileProblems { path, index };
+        let unavailable =
+            |error: std::io::Error| fail.capability("A directory cannot be enumerated.", &error);
         let directory = self
             ._workspace_dir
             .open_dir_nofollow(path.strip_prefix(self.workspace).unwrap())
@@ -1493,13 +1485,8 @@ impl<'a> WorkspaceEditPlanner<'a> {
                 return Ok(missing_resource(path));
             }
             Err(error) => {
-                return Err(problem(
-                    "filesystem_capability_unavailable",
-                    "A filesystem resource cannot be inspected.",
-                    Some(index),
-                    Some(path),
-                    Some(json!({"reason": error.to_string()})),
-                ));
+                return Err(FileProblems { path, index }
+                    .capability("A filesystem resource cannot be inspected.", &error));
             }
         };
         if metadata.file_type().is_symlink() || metadata_is_reparse_point(&metadata) {
@@ -1984,120 +1971,127 @@ fn problem(
     }
 }
 
-fn hash_file(path: &Path, index: u64) -> Result<String, WorkspaceEditProblem> {
-    let mut file = open_file_for_inspection(path).map_err(|error| {
+struct FileProblems<'a> {
+    path: &'a Path,
+    index: u64,
+}
+
+impl FileProblems<'_> {
+    fn capability(&self, message: &str, error: &std::io::Error) -> WorkspaceEditProblem {
         problem(
             "filesystem_capability_unavailable",
-            "A regular file cannot be opened.",
-            Some(index),
-            Some(path),
+            message,
+            Some(self.index),
+            Some(self.path),
             Some(json!({"reason": error.to_string()})),
         )
-    })?;
-    let accessed = file
-        .metadata()
-        .and_then(|metadata| metadata.accessed())
-        .map_err(|error| {
-            problem(
-                "metadata_unsupported",
-                "A regular file access time cannot be inspected.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
-            )
-        })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    let read_result = loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            problem(
-                "filesystem_capability_unavailable",
-                "A regular file cannot be read.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
-            )
-        })?;
-        if read == 0 {
-            break Ok(());
-        }
-        hasher.update(&buffer[..read]);
-    };
-    let restore_result = file.set_times(std::fs::FileTimes::new().set_accessed(accessed));
-    read_result?;
-    restore_result.map_err(|error| {
+    }
+
+    fn metadata(&self, message: &str, error: &std::io::Error) -> WorkspaceEditProblem {
         problem(
             "metadata_unsupported",
-            "A regular file access time cannot be restored after inspection.",
-            Some(index),
-            Some(path),
+            message,
+            Some(self.index),
+            Some(self.path),
             Some(json!({"reason": error.to_string()})),
         )
+    }
+}
+
+fn with_inspected_file<S, T>(
+    path: &Path,
+    index: u64,
+    subject: &str,
+    capture: impl FnOnce(&mut File) -> Result<(S, std::time::SystemTime), WorkspaceEditProblem>,
+    read: impl FnOnce(&mut File, &S) -> Result<T, WorkspaceEditProblem>,
+) -> Result<T, WorkspaceEditProblem> {
+    let fail = FileProblems { path, index };
+    let mut file = open_file_for_inspection(path)
+        .map_err(|error| fail.capability(&format!("A {subject} cannot be opened."), &error))?;
+    let (state, accessed) = capture(&mut file)?;
+    let read_result = read(&mut file, &state);
+    let restore_result = file.set_times(std::fs::FileTimes::new().set_accessed(accessed));
+    let value = read_result?;
+    restore_result.map_err(|error| {
+        fail.metadata(
+            &format!("A {subject} access time cannot be restored after inspection."),
+            &error,
+        )
     })?;
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    Ok(value)
+}
+
+fn hash_file(path: &Path, index: u64) -> Result<String, WorkspaceEditProblem> {
+    with_inspected_file(
+        path,
+        index,
+        "regular file",
+        |file| {
+            let fail = FileProblems { path, index };
+            let accessed = file
+                .metadata()
+                .and_then(|metadata| metadata.accessed())
+                .map_err(|error| {
+                    fail.metadata("A regular file access time cannot be inspected.", &error)
+                })?;
+            Ok(((), accessed))
+        },
+        |file, ()| {
+            let fail = FileProblems { path, index };
+            let mut hasher = Sha256::new();
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let read = file
+                    .read(&mut buffer)
+                    .map_err(|error| fail.capability("A regular file cannot be read.", &error))?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+        },
+    )
 }
 
 fn read_text_file(path: &Path, limit: u64, index: u64) -> Result<Vec<u8>, WorkspaceEditProblem> {
-    let mut file = open_file_for_inspection(path).map_err(|error| {
-        problem(
-            "filesystem_capability_unavailable",
-            "A text Document cannot be opened.",
-            Some(index),
-            Some(path),
-            Some(json!({"reason": error.to_string()})),
-        )
-    })?;
-    let metadata = file.metadata().map_err(|error| {
-        problem(
-            "filesystem_capability_unavailable",
-            "A text Document cannot be inspected.",
-            Some(index),
-            Some(path),
-            Some(json!({"reason": error.to_string()})),
-        )
-    })?;
-    if metadata.len() > limit {
-        return Err(problem(
-            "resource_limit_exceeded",
-            "A text Document exceeds the configured Preview limit.",
-            Some(index),
-            Some(path),
-            Some(
-                json!({"resource": "documentTextBytes", "limit": limit, "observed": metadata.len()}),
-            ),
-        ));
-    }
-    let accessed = metadata.accessed().map_err(|error| {
-        problem(
-            "metadata_unsupported",
-            "A text Document access time cannot be inspected.",
-            Some(index),
-            Some(path),
-            Some(json!({"reason": error.to_string()})),
-        )
-    })?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    let read_result = file.read_to_end(&mut bytes);
-    let restore_result = file.set_times(std::fs::FileTimes::new().set_accessed(accessed));
-    read_result.map_err(|error| {
-        problem(
-            "filesystem_capability_unavailable",
-            "A text Document cannot be read.",
-            Some(index),
-            Some(path),
-            Some(json!({"reason": error.to_string()})),
-        )
-    })?;
-    restore_result.map_err(|error| {
-        problem(
-            "metadata_unsupported",
-            "A text Document access time cannot be restored after inspection.",
-            Some(index),
-            Some(path),
-            Some(json!({"reason": error.to_string()})),
-        )
-    })?;
-    Ok(bytes)
+    with_inspected_file(
+        path,
+        index,
+        "text Document",
+        |file| {
+            let fail = FileProblems { path, index };
+            let metadata = file
+                .metadata()
+                .map_err(|error| fail.capability("A text Document cannot be inspected.", &error))?;
+            if metadata.len() > limit {
+                return Err(problem(
+                    "resource_limit_exceeded",
+                    "A text Document exceeds the configured Preview limit.",
+                    Some(index),
+                    Some(path),
+                    Some(
+                        json!({"resource": "documentTextBytes", "limit": limit, "observed": metadata.len()}),
+                    ),
+                ));
+            }
+            let accessed = metadata.accessed().map_err(|error| {
+                fail.metadata("A text Document access time cannot be inspected.", &error)
+            })?;
+            Ok((metadata.len() as usize, accessed))
+        },
+        |file, &length| {
+            let fail = FileProblems { path, index };
+            let mut bytes = Vec::with_capacity(length);
+            file.read_to_end(&mut bytes)
+                .map_err(|error| fail.capability("A text Document cannot be read.", &error))?;
+            Ok(bytes)
+        },
+    )
+}
+
+fn resource_identity_digest(identity: Value) -> String {
+    digest_canonical_value("lspctl-resource-identity-v1", &identity)
 }
 
 fn identity_digest(
@@ -2105,44 +2099,36 @@ fn identity_digest(
     metadata: &Metadata,
     index: u64,
 ) -> Result<String, WorkspaceEditProblem> {
-    let mut identity = json!({});
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        identity["device"] = json!(metadata.dev());
-        identity["inode"] = json!(metadata.ino());
         let _ = (path, index);
+        Ok(resource_identity_digest(
+            json!({"device": metadata.dev(), "inode": metadata.ino()}),
+        ))
     }
     #[cfg(windows)]
     {
         let _ = metadata;
         let (volume_serial, file_index) = windows_file_identity(path).map_err(|error| {
-            problem(
-                "filesystem_capability_unavailable",
-                "A Mutation resource identity cannot be inspected.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
-            )
+            FileProblems { path, index }
+                .capability("A Mutation resource identity cannot be inspected.", &error)
         })?;
-        identity["volumeSerial"] = json!(volume_serial);
-        identity["fileIndex"] = json!(file_index);
+        Ok(resource_identity_digest(
+            json!({"volumeSerial": volume_serial, "fileIndex": file_index}),
+        ))
     }
-    Ok(digest_canonical_value(
-        "lspctl-resource-identity-v1",
-        &identity,
-    ))
 }
 
 /// Identity from the actual no-follow handle retained across an Application effect.
 pub(super) fn open_file_identity(file: &File) -> std::io::Result<String> {
-    let mut identity = json!({});
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let metadata = file.metadata()?;
-        identity["device"] = json!(metadata.dev());
-        identity["inode"] = json!(metadata.ino());
+        Ok(resource_identity_digest(
+            json!({"device": metadata.dev(), "inode": metadata.ino()}),
+        ))
     }
     #[cfg(windows)]
     {
@@ -2154,15 +2140,12 @@ pub(super) fn open_file_identity(file: &File) -> std::io::Result<String> {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        identity["volumeSerial"] = json!(information.dwVolumeSerialNumber);
-        identity["fileIndex"] = json!(
-            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow)
-        );
+        let file_index =
+            (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+        Ok(resource_identity_digest(
+            json!({"volumeSerial": information.dwVolumeSerialNumber, "fileIndex": file_index}),
+        ))
     }
-    Ok(digest_canonical_value(
-        "lspctl-resource-identity-v1",
-        &identity,
-    ))
 }
 
 #[cfg(windows)]
@@ -2230,27 +2213,14 @@ fn metadata_digest(
         value["mode"] = json!(metadata.mode());
         value["uid"] = json!(metadata.uid());
         value["gid"] = json!(metadata.gid());
+        let fail = FileProblems { path, index };
         let mut attributes = Map::new();
-        for name in xattr::list(path).map_err(|error| {
-            problem(
-                "metadata_unsupported",
-                "Extended attributes cannot be enumerated.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
-            )
-        })? {
+        for name in xattr::list(path)
+            .map_err(|error| fail.metadata("Extended attributes cannot be enumerated.", &error))?
+        {
             let name_text = name.to_string_lossy().into_owned();
             let bytes = xattr::get(path, &name)
-                .map_err(|error| {
-                    problem(
-                        "metadata_unsupported",
-                        "An extended attribute cannot be read.",
-                        Some(index),
-                        Some(path),
-                        Some(json!({"reason": error.to_string()})),
-                    )
-                })?
+                .map_err(|error| fail.metadata("An extended attribute cannot be read.", &error))?
                 .unwrap_or_default();
             attributes.insert(name_text, Value::String(hex::encode(bytes)));
         }
@@ -2266,26 +2236,21 @@ fn metadata_digest(
         use std::os::windows::fs::MetadataExt;
         value["fileAttributes"] = json!(metadata.file_attributes());
         value["creationTime"] = json!(metadata.creation_time());
+        let fail = FileProblems { path, index };
         value["securityDescriptor"] = Value::String(hex::encode(
             windows_security_descriptor(path).map_err(|error| {
-                problem(
-                    "metadata_unsupported",
+                fail.metadata(
                     "The Windows security descriptor cannot be inspected.",
-                    Some(index),
-                    Some(path),
-                    Some(json!({"reason": error.to_string()})),
+                    &error,
                 )
             })?,
         ));
         if metadata.is_file() {
             value["alternateStreams"] =
                 Value::Object(windows_alternate_streams(path).map_err(|error| {
-                    problem(
-                        "metadata_unsupported",
+                    fail.metadata(
                         "Windows alternate data streams cannot be inspected.",
-                        Some(index),
-                        Some(path),
-                        Some(json!({"reason": error.to_string()})),
+                        &error,
                     )
                 })?);
         }
@@ -2482,24 +2447,12 @@ fn metadata_link_count(
     windows_file_information(path)
         .map(|information| u64::from(information.nNumberOfLinks))
         .map_err(|error| {
-            problem(
-                "filesystem_capability_unavailable",
+            FileProblems { path, index }.capability(
                 "A Mutation resource link count cannot be inspected.",
-                Some(index),
-                Some(path),
-                Some(json!({"reason": error.to_string()})),
+                &error,
             )
         })
 }
-#[cfg(not(any(unix, windows)))]
-fn metadata_link_count(
-    _path: &Path,
-    _metadata: &Metadata,
-    _index: u64,
-) -> Result<u64, WorkspaceEditProblem> {
-    Ok(1)
-}
-
 #[cfg(unix)]
 fn metadata_is_sparse(metadata: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -2510,11 +2463,6 @@ fn metadata_is_sparse(metadata: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_attributes() & 0x200 != 0
 }
-#[cfg(not(any(unix, windows)))]
-fn metadata_is_sparse(_metadata: &Metadata) -> bool {
-    false
-}
-
 #[cfg(windows)]
 fn metadata_is_reparse_point(metadata: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;

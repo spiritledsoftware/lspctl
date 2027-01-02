@@ -12,6 +12,8 @@ import sys
 import venv
 from pathlib import Path
 
+from smoke_environment import native
+
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE_VERSIONS = json.loads(
     (ROOT / "assets/reference-servers.json").read_text(encoding="utf-8")
@@ -25,12 +27,6 @@ BASEDPYRIGHT = REFERENCE_VERSIONS["basedpyright"]["version"]
 def executable(directory: Path, name: str) -> Path:
     suffix = ".exe" if os.name == "nt" else ""
     return directory / f"{name}{suffix}"
-
-
-def native(path: Path) -> Path:
-    if os.name == "nt" and path.suffix.lower() != ".exe":
-        return path.with_suffix(".exe")
-    return path
 
 
 def main() -> None:
@@ -82,7 +78,7 @@ def main() -> None:
         python = executable(scripts, "python")
         subprocess.run([str(python), "-m", "pip", "install", f"basedpyright=={BASEDPYRIGHT}", "jsonschema==4.25.1"], check=True)
         server = executable(scripts, "basedpyright-langserver")
-        command = [str(python), str(ROOT / "scripts/release/reference_smoke.py"), "--binary", str(binary), "--require-schema-validation", "--output", str(output), "--server", "basedpyright", "--executable", str(server), "--server-arg=--stdio", "--language-id", "python", "--extension", ".py", "--fixture", "python"]
+        command = [str(python), *smoke[1:], "--server", "basedpyright", "--executable", str(server), "--server-arg=--stdio", "--language-id", "python", "--extension", ".py", "--fixture", "python"]
     subprocess.run(command, check=True)
 
 

@@ -37,6 +37,11 @@ pub(crate) fn failure_envelope(command: Vec<String>, failure: &ContractFailure) 
     })
 }
 
+/// Wraps one successful result in the stable machine envelope.
+pub(crate) fn success_envelope(command: &[String], result: Value) -> Value {
+    json!({"schemaVersion": 1, "ok": true, "command": command, "result": result})
+}
+
 /// Returns the checked v1 command and machine-contract catalog.
 pub(crate) fn contract_catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
@@ -202,6 +207,36 @@ fn known_schema_subject(subject: &[String]) -> bool {
         })
 }
 
+pub(crate) fn command_flag_names<'a>(command: &'a Value, catalog: &'a Value) -> Vec<&'a str> {
+    let mut flags = Vec::new();
+    for option_set in command["optionSets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        flags.extend(
+            catalog["optionSets"][option_set]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str),
+        );
+    }
+    for key in ["requiredFlags", "optionalFlags"] {
+        flags.extend(
+            command[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    flags.retain(|flag| seen.insert(*flag));
+    flags
+}
+
 fn compact_catalog_index() -> Value {
     json!({
         "commands": contract_catalog()["commands"]
@@ -232,30 +267,8 @@ fn focused_catalog(subject: &[String]) -> Value {
         .collect::<Vec<_>>();
     let mut options = Map::new();
     for command in &matching_commands {
-        for option_set in command["optionSets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            for flag in contract_catalog()["optionSets"][option_set]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str)
-            {
-                options.insert(flag.to_owned(), contract_catalog()["options"][flag].clone());
-            }
-        }
-        for key in ["requiredFlags", "optionalFlags"] {
-            for flag in command[key]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                options.insert(flag.to_owned(), contract_catalog()["options"][flag].clone());
-            }
+        for flag in command_flag_names(command, contract_catalog()) {
+            options.insert(flag.to_owned(), contract_catalog()["options"][flag].clone());
         }
     }
 

@@ -22,7 +22,6 @@ enum Scenario {
     Delayed,
     DelayedInitialization,
     NotificationFlood,
-    OutOfOrder,
     MalformedHeader,
     MalformedJson,
     ConflictingLength,
@@ -42,7 +41,6 @@ impl Scenario {
             "delayed" => Ok(Self::Delayed),
             "delayed-initialization" => Ok(Self::DelayedInitialization),
             "notification-flood" => Ok(Self::NotificationFlood),
-            "out-of-order" => Ok(Self::OutOfOrder),
             "malformed-header" => Ok(Self::MalformedHeader),
             "malformed-json" => Ok(Self::MalformedJson),
             "conflicting-length" => Ok(Self::ConflictingLength),
@@ -685,7 +683,8 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                 while !marker.with_extension("start").exists() {
                     thread::sleep(Duration::from_millis(2));
                 }
-                if message["params"]["breakInput"] == true {
+                let break_input = message["params"]["breakInput"] == true;
+                if break_input {
                     // No further stdin access follows: transfer and close its process-owned handle.
                     #[cfg(unix)]
                     {
@@ -698,21 +697,18 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                         unsafe { drop(File::from_raw_handle(input.get_ref().as_raw_handle())) };
                     }
                     std::fs::write(marker.with_extension("stalled"), "input closed\n").unwrap();
-                    while !marker.with_extension("dispatch").exists() {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    if result(&mut output, &message, json!({"fixture": true}), scenario).is_err() {
-                        return ExitCode::from(1);
-                    }
-                    thread::sleep(Duration::from_secs(10));
-                    return ExitCode::SUCCESS;
+                } else {
+                    std::fs::write(marker.with_extension("stalled"), "not reading\n").unwrap();
                 }
-                std::fs::write(marker.with_extension("stalled"), "not reading\n").unwrap();
                 while !marker.with_extension("dispatch").exists() {
                     thread::sleep(Duration::from_millis(2));
                 }
                 if result(&mut output, &message, json!({"fixture": true}), scenario).is_err() {
                     return ExitCode::from(1);
+                }
+                if break_input {
+                    thread::sleep(Duration::from_secs(10));
+                    return ExitCode::SUCCESS;
                 }
                 while !marker.with_extension("resume").exists() {
                     thread::sleep(Duration::from_millis(2));
@@ -970,31 +966,37 @@ fn update_open_documents(message: &Value, open_documents: &mut BTreeMap<String, 
     }
 }
 
+fn read_callback_frame<R: BufRead>(
+    input: &mut R,
+    open_documents: &mut BTreeMap<String, String>,
+    matches: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    loop {
+        let message = read_frame(input).ok().flatten()?;
+        if message.get("method").is_none() && matches(&message) {
+            return Some(message);
+        }
+        update_open_documents(&message, open_documents);
+    }
+}
+
 fn read_callback_result<R: BufRead>(
     input: &mut R,
     open_documents: &mut BTreeMap<String, String>,
     callback_id: &Value,
 ) -> Option<Value> {
-    loop {
-        let message = read_frame(input).ok().flatten()?;
-        if message.get("method").is_none() && message.get("id") == Some(callback_id) {
-            return message.get("result").cloned();
-        }
-        update_open_documents(&message, open_documents);
-    }
+    read_callback_frame(input, open_documents, |message| {
+        message.get("id") == Some(callback_id)
+    })?
+    .get("result")
+    .cloned()
 }
 
 fn read_callback_message<R: BufRead>(
     input: &mut R,
     open_documents: &mut BTreeMap<String, String>,
 ) -> Option<Value> {
-    loop {
-        let message = read_frame(input).ok().flatten()?;
-        if message.get("method").is_none() && message.get("id").is_some() {
-            return Some(message);
-        }
-        update_open_documents(&message, open_documents);
-    }
+    read_callback_frame(input, open_documents, |message| message.get("id").is_some())
 }
 
 fn result(

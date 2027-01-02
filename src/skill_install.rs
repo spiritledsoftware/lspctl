@@ -78,12 +78,10 @@ pub(crate) fn install(invocation: &ParsedInvocation) -> Result<Value, ContractFa
         std::env::current_dir().map_err(|error| install_failure(scope, Path::new("."), &error))?
     };
     let result = install_to(&base, scope, invocation.has_option("--replace"))?;
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": invocation.command_path(),
-        "result": result
-    }))
+    Ok(crate::contract::success_envelope(
+        invocation.command_path(),
+        result,
+    ))
 }
 
 fn install_to(base: &Path, scope: &str, replace: bool) -> Result<Value, ContractFailure> {

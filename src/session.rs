@@ -30,7 +30,7 @@ use crate::{
         resolved_user_state_directory, select_configured_server, select_named_server,
         select_server,
     },
-    contract::ContractFailure,
+    contract::{ContractFailure, success_envelope},
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
         PreviewProposal, QueryContext, QueryExecutionFailure, SessionDispatcher, compose, execute,
@@ -647,20 +647,10 @@ pub(crate) fn run_hidden_owner(arguments: &[OsString]) -> ExitCode {
 }
 
 async fn list_sessions(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
-    let workspace_uri = invocation
-        .option_path("--workspace")
-        .map(|path| workspace_from_path(&path, true).map(|workspace| workspace.uri))
-        .transpose()?;
-    let server = invocation.option_string("--server");
+    let (workspace_uri, server) = workspace_server_selection(invocation)?;
     let mut sessions = Vec::new();
     for endpoint in live_endpoints().await? {
-        if workspace_uri
-            .as_ref()
-            .is_some_and(|workspace| workspace != &endpoint.workspace_uri)
-            || server
-                .as_ref()
-                .is_some_and(|server| server != &endpoint.server)
-        {
+        if !endpoint_matches_selection(&endpoint, workspace_uri.as_deref(), server.as_deref()) {
             continue;
         }
         if let Ok(status) = send_owner_request(&endpoint, OwnerRequest::Status).await {
@@ -742,20 +732,11 @@ async fn select_live_endpoint(
             .filter(|endpoint| endpoint.owner_generation == generation)
             .collect::<Vec<_>>()
     } else {
-        let workspace_uri = invocation
-            .option_path("--workspace")
-            .map(|path| workspace_from_path(&path, true).map(|workspace| workspace.uri))
-            .transpose()?;
-        let server = invocation.option_string("--server");
+        let (workspace_uri, server) = workspace_server_selection(invocation)?;
         endpoints
             .into_iter()
             .filter(|endpoint| {
-                workspace_uri
-                    .as_ref()
-                    .is_none_or(|workspace| workspace == &endpoint.workspace_uri)
-                    && server
-                        .as_ref()
-                        .is_none_or(|server| server == &endpoint.server)
+                endpoint_matches_selection(endpoint, workspace_uri.as_deref(), server.as_deref())
             })
             .collect::<Vec<_>>()
     };
@@ -807,31 +788,38 @@ async fn live_endpoints() -> Result<Vec<OwnerEndpoint>, ContractFailure> {
     Ok(endpoints)
 }
 
+fn workspace_server_selection(
+    invocation: &ParsedInvocation,
+) -> Result<(Option<String>, Option<String>), ContractFailure> {
+    let workspace_uri = invocation
+        .option_path("--workspace")
+        .map(|path| workspace_from_path(&path, true).map(|workspace| workspace.uri))
+        .transpose()?;
+    Ok((workspace_uri, invocation.option_string("--server")))
+}
+
+fn endpoint_matches_selection(
+    endpoint: &OwnerEndpoint,
+    workspace_uri: Option<&str>,
+    server: Option<&str>,
+) -> bool {
+    workspace_uri.is_none_or(|workspace| workspace == endpoint.workspace_uri)
+        && server.is_none_or(|server| server == endpoint.server)
+}
+
 /// Drains live Owners whose authorization may have changed.
 pub(crate) fn signal_workspace_owners(
     workspace_uri: &str,
     servers: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    run_async(async {
-        let Ok(endpoints) = live_endpoints().await else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut signalled = Vec::new();
-        let mut failures = Vec::new();
-        for endpoint in endpoints.into_iter().filter(|endpoint| {
+    run_async(partition_owner_requests(
+        |endpoint| {
             endpoint.workspace_uri == workspace_uri
                 && servers.iter().any(|server| server == &endpoint.server)
-        }) {
-            let generation = endpoint.owner_generation.clone();
-            match send_owner_request(&endpoint, OwnerRequest::Stop { force: false }).await {
-                Ok(_) => signalled.push(generation),
-                Err(_) => failures.push(generation),
-            }
-        }
-        signalled.sort();
-        failures.sort();
-        (signalled, failures)
-    })
+        },
+        || OwnerRequest::Stop { force: false },
+        |_| true,
+    ))
 }
 
 /// Refreshes open Documents after a committed external Workspace mutation.
@@ -841,37 +829,40 @@ pub(crate) fn refresh_workspace_owners(
     session_identity: Option<&str>,
     file_operations: &[Value],
 ) -> (Vec<String>, Vec<String>) {
-    run_async(async {
-        let Ok(endpoints) = live_endpoints().await else {
-            return (Vec::new(), Vec::new());
-        };
-        let mut refreshed = Vec::new();
-        let mut failures = Vec::new();
-        for endpoint in endpoints.into_iter().filter(|endpoint| {
+    run_async(partition_owner_requests(
+        |endpoint| {
             endpoint.workspace_uri == workspace_uri
                 && server.is_none_or(|server| server == endpoint.server)
                 && session_identity
                     .is_none_or(|session_identity| session_identity == endpoint.session_identity)
-        }) {
-            let generation = endpoint.owner_generation.clone();
-            match send_owner_request(
-                &endpoint,
-                OwnerRequest::RefreshDocuments {
-                    file_operations: file_operations.to_vec(),
-                },
-            )
-            .await
-            {
-                Ok(result) if result["delivered"].as_bool() == Some(true) => {
-                    refreshed.push(generation)
-                }
-                _ => failures.push(generation),
-            }
+        },
+        || OwnerRequest::RefreshDocuments {
+            file_operations: file_operations.to_vec(),
+        },
+        |result| result["delivered"].as_bool() == Some(true),
+    ))
+}
+
+async fn partition_owner_requests(
+    select: impl Fn(&OwnerEndpoint) -> bool,
+    request: impl Fn() -> OwnerRequest,
+    succeeded: impl Fn(&Value) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let Ok(endpoints) = live_endpoints().await else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    for endpoint in endpoints.into_iter().filter(|endpoint| select(endpoint)) {
+        let generation = endpoint.owner_generation.clone();
+        match send_owner_request(&endpoint, request()).await {
+            Ok(result) if succeeded(&result) => successes.push(generation),
+            _ => failures.push(generation),
         }
-        refreshed.sort();
-        failures.sort();
-        (refreshed, failures)
-    })
+    }
+    successes.sort();
+    failures.sort();
+    (successes, failures)
 }
 
 async fn probe_endpoint(endpoint: &OwnerEndpoint) -> Result<(), ContractFailure> {
@@ -1064,9 +1055,6 @@ fn disable_standard_stream_inheritance() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-fn detach_command(_command: &mut Command) {}
-
 struct OwnerStatePaths {
     endpoints: PathBuf,
     locks: PathBuf,
@@ -1208,11 +1196,7 @@ fn duration_millis(value: &str) -> u64 {
     parse_duration(value).as_millis() as u64
 }
 
-fn success_envelope(command: &[String], result: Value) -> Value {
-    json!({"schemaVersion": 1, "ok": true, "command": command, "result": result})
-}
-
-fn contract_failure_from_owner(error: Value) -> ContractFailure {
+pub(crate) fn contract_failure_from_owner(error: Value) -> ContractFailure {
     let code = error
         .get("code")
         .and_then(Value::as_str)

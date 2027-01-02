@@ -411,31 +411,22 @@ pub(crate) fn document_language_id(
         return Ok(explicit.to_owned());
     }
     let file = file.to_string_lossy().to_ascii_lowercase();
-    let matching = configuration
+    let matching_routes = configuration
         .routes
         .iter()
-        .filter(|route| route.server == server)
-        .flat_map(|route| {
-            route
-                .extensions
-                .iter()
-                .map(move |extension| (route, extension))
+        .filter(|route| route.server == server);
+    let longest = longest_matching_extension(matching_routes.clone(), &file).ok_or_else(|| {
+        server_selection_failure(
+            "No language route for the selected server matches a synchronized Document.",
+        )
+    })?;
+    let languages = matching_routes
+        .filter(|route| {
+            route.extensions.iter().any(|extension| {
+                extension.len() == longest && file.ends_with(&extension.to_ascii_lowercase())
+            })
         })
-        .filter(|(_, extension)| file.ends_with(&extension.to_ascii_lowercase()))
-        .collect::<Vec<_>>();
-    let longest = matching
-        .iter()
-        .map(|(_, extension)| extension.len())
-        .max()
-        .ok_or_else(|| {
-            server_selection_failure(
-                "No language route for the selected server matches a synchronized Document.",
-            )
-        })?;
-    let languages = matching
-        .into_iter()
-        .filter(|(_, extension)| extension.len() == longest)
-        .map(|(route, _)| route.language_id.clone())
+        .map(|route| route.language_id.clone())
         .collect::<BTreeSet<_>>();
     if languages.len() != 1 {
         return Err(server_selection_failure(
@@ -608,11 +599,6 @@ fn encode_os_string(value: &OsStr) -> Value {
         Some(value) => json!({"utf8": value}),
         None => json!({"windowsWide": value.encode_wide().collect::<Vec<_>>() }),
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn encode_os_string(value: &OsStr) -> Value {
-    json!({"utf8Lossy": value.to_string_lossy()})
 }
 
 pub(crate) fn canonical_workspace(path: &Path) -> Result<PathBuf, ContractFailure> {
@@ -887,31 +873,21 @@ fn apply_cli_overrides(
     {
         server.project_fields.remove("environment");
     }
-    let initialization_options = invocation
-        .option_string("--initialization-options-json")
-        .map(|value| serde_json::from_str(&value).expect("Clap validates inline JSON"))
-        .map(Ok)
-        .or_else(|| {
-            invocation
-                .option_path("--initialization-options-file")
-                .map(|path| read_json_input(&path, false))
-        })
-        .transpose()?;
-    if let Some(value) = initialization_options {
+    if let Some(value) = json_option_override(
+        invocation,
+        "--initialization-options-json",
+        "--initialization-options-file",
+        false,
+    )? {
         server.initialization_options = Some(sourced(value, ConfigSource::Cli, &directory));
         server.project_fields.remove("initialization_options");
     }
-    let server_settings = invocation
-        .option_string("--server-settings-json")
-        .map(|value| serde_json::from_str(&value).expect("Clap validates inline JSON"))
-        .map(Ok)
-        .or_else(|| {
-            invocation
-                .option_path("--server-settings-file")
-                .map(|path| read_json_input(&path, true))
-        })
-        .transpose()?;
-    if let Some(value) = server_settings {
+    if let Some(value) = json_option_override(
+        invocation,
+        "--server-settings-json",
+        "--server-settings-file",
+        true,
+    )? {
         server.settings = sourced(value, ConfigSource::Cli, &directory);
         server.project_fields.remove("settings");
     }
@@ -921,28 +897,36 @@ fn apply_cli_overrides(
     Ok(())
 }
 
+fn json_option_override(
+    invocation: &ParsedInvocation,
+    json_option: &str,
+    file_option: &str,
+    object_required: bool,
+) -> Result<Option<Value>, ContractFailure> {
+    invocation
+        .option_string(json_option)
+        .map(|value| Ok(serde_json::from_str(&value).expect("Clap validates inline JSON")))
+        .or_else(|| {
+            invocation
+                .option_path(file_option)
+                .map(|path| read_json_input(&path, object_required))
+        })
+        .transpose()
+}
+
 fn read_json_input(path: &Path, object_required: bool) -> Result<Value, ContractFailure> {
     let bytes = fs::read(path).map_err(|error| {
         input_failure(
             "input_read_failed",
             "A JSON input file could not be read.",
-            json!({
-                "source": "file",
-                "path": path,
-                "osCode": error.raw_os_error()
-            }),
+            json!({"source": "file", "path": path, "osCode": error.raw_os_error()}),
         )
     })?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
         input_failure(
             "invalid_json_input",
             "A JSON input file is invalid.",
-            json!({
-                "source": "file",
-                "path": path,
-                "line": error.line(),
-                "column": error.column()
-            }),
+            json!({"source": "file", "path": path, "line": error.line(), "column": error.column()}),
         )
     })?;
     if object_required && !value.is_object() {
@@ -1121,7 +1105,7 @@ fn validate_user_file(config: &UserConfigFile, path: &Path) -> Result<(), Contra
             validate_duration(duration, "servers.published_diagnostics_wait")?;
         }
         if let Some(value) = &server.initialization_options {
-            reject_toml_datetime(value)?;
+            toml_to_json(value)?;
         }
         if let Some(value) = &server.settings {
             table_to_json(value)?;
@@ -1134,7 +1118,7 @@ fn validate_project_file(config: &ProjectConfigFile, path: &Path) -> Result<(), 
     for (name, server) in &config.servers {
         validate_server_name(name, path)?;
         if let Some(value) = &server.initialization_options {
-            reject_toml_datetime(value)?;
+            toml_to_json(value)?;
         }
         if let Some(value) = &server.settings {
             table_to_json(value)?;
@@ -1209,22 +1193,23 @@ fn unique_route_server(
     }
 }
 
+fn longest_matching_extension<'a>(
+    routes: impl Iterator<Item = &'a RouteConfig>,
+    file: &str,
+) -> Option<usize> {
+    routes
+        .flat_map(|route| &route.extensions)
+        .filter(|extension| file.ends_with(&extension.to_ascii_lowercase()))
+        .map(|extension| extension.len())
+        .max()
+}
+
 fn longest_extension_server(
     routes: &[RouteConfig],
     file: &Path,
 ) -> Result<String, ContractFailure> {
     let file = file.to_string_lossy().to_ascii_lowercase();
-    let longest = routes
-        .iter()
-        .flat_map(|route| {
-            route
-                .extensions
-                .iter()
-                .map(move |extension| (route, extension))
-        })
-        .filter(|(_, extension)| file.ends_with(&extension.to_ascii_lowercase()))
-        .map(|(_, extension)| extension.len())
-        .max()
+    let longest = longest_matching_extension(routes.iter(), &file)
         .ok_or_else(|| server_selection_failure("No route matches the target file."))?;
     unique_route_server(routes, |route| {
         route.extensions.iter().any(|extension| {
@@ -1291,11 +1276,7 @@ fn toml_to_json(value: &toml::Value) -> Result<Value, ContractFailure> {
             .map(toml_to_json)
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
-        toml::Value::Table(values) => values
-            .iter()
-            .map(|(key, value)| Ok((key.clone(), toml_to_json(value)?)))
-            .collect::<Result<Map<_, _>, _>>()
-            .map(Value::Object),
+        toml::Value::Table(values) => table_to_json(values),
         _ => Err(simple_configuration_failure(
             "TOML date and time values are not allowed in opaque server settings.",
         )),
@@ -1303,11 +1284,11 @@ fn toml_to_json(value: &toml::Value) -> Result<Value, ContractFailure> {
 }
 
 fn table_to_json(table: &toml::Table) -> Result<Value, ContractFailure> {
-    toml_to_json(&toml::Value::Table(table.clone()))
-}
-
-fn reject_toml_datetime(value: &toml::Value) -> Result<(), ContractFailure> {
-    toml_to_json(value).map(|_| ())
+    table
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), toml_to_json(value)?)))
+        .collect::<Result<Map<_, _>, _>>()
+        .map(Value::Object)
 }
 
 fn validate_version(version: u32, path: &Path) -> Result<(), ContractFailure> {
@@ -1337,13 +1318,7 @@ fn validate_server_name(name: &str, path: &Path) -> Result<(), ContractFailure> 
 }
 
 fn validate_duration(value: &str, field: &str) -> Result<Duration, ContractFailure> {
-    let (digits, multiplier) = if let Some(digits) = value.strip_suffix("ms") {
-        (digits, 1)
-    } else if let Some(digits) = value.strip_suffix('s') {
-        (digits, 1_000)
-    } else if let Some(digits) = value.strip_suffix('m') {
-        (digits, 60_000)
-    } else {
+    let Some((digits, multiplier)) = crate::cli::duration_parts(value) else {
         return Err(simple_configuration_failure(&format!(
             "{field} is not a valid duration"
         )));
@@ -1393,16 +1368,7 @@ fn configuration_failure(
 }
 
 fn simple_configuration_failure(message: &str) -> ContractFailure {
-    ContractFailure {
-        exit_code: 3,
-        category: "blocked",
-        code: "invalid_configuration",
-        message: "Configuration is invalid.".to_owned(),
-        stage: "load_configuration",
-        delivery: "not_sent",
-        retry: "after_change",
-        data: json!({"path": "", "problems": [{"code": "invalid_value", "message": message}]}),
-    }
+    configuration_failure(Path::new(""), "invalid_value", message, None)
 }
 
 fn ensure_configuration_path(mut failure: ContractFailure, path: &Path) -> ContractFailure {

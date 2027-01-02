@@ -11,13 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from smoke_environment import isolated_user_environment
-
-
-def native(path: Path) -> Path:
-    if os.name == "nt" and path.suffix.lower() != ".exe":
-        return path.with_suffix(".exe")
-    return path
+from smoke_environment import isolated_user_environment, native
 
 
 def environment(root: Path) -> dict[str, str]:
@@ -28,10 +22,6 @@ def environment(root: Path) -> dict[str, str]:
     values.setdefault("CARGO_HOME", str(toolchain_home / ".cargo"))
     values.setdefault("RUSTUP_HOME", str(toolchain_home / ".rustup"))
     return values
-
-
-def toml_string(value: str) -> str:
-    return json.dumps(value)
 
 
 class Smoke:
@@ -137,12 +127,12 @@ def main() -> None:
         source, line, column, new_name = fixture(arguments.fixture, workspace)
         config = [
             "version = 1",
-            f"default_server = {toml_string(arguments.server)}",
-            "routes = [{ server = " + toml_string(arguments.server)
-            + ", language_id = " + toml_string(arguments.language_id)
-            + ", extensions = [" + toml_string(arguments.extension) + "] }]",
+            f"default_server = {json.dumps(arguments.server)}",
+            "routes = [{ server = " + json.dumps(arguments.server)
+            + ", language_id = " + json.dumps(arguments.language_id)
+            + ", extensions = [" + json.dumps(arguments.extension) + "] }]",
             f"[servers.{arguments.server}]",
-            f"executable = {toml_string(str(arguments.executable.resolve()))}",
+            f"executable = {json.dumps(str(arguments.executable.resolve()))}",
             "args = " + json.dumps(arguments.server_arg),
         ]
         (workspace / ".lspctl.toml").write_text("\n".join(config) + "\n", encoding="utf-8")

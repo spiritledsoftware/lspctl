@@ -41,6 +41,37 @@ def load_script(path: Path):
     return module
 
 
+def skill_fixture(root: Path) -> Path:
+    skill = root / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+    return skill
+
+
+def build_release_archive(
+    binary: Path,
+    target: str,
+    skill: Path,
+    output: Path,
+    environment: dict[str, str] | None = None,
+) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            str(ARCHIVE),
+            "--binary", str(binary),
+            "--target", target,
+            "--version", "1.2.3",
+            "--commit", "0123456789abcdef",
+            "--rust-version", "rustc 1.89.0",
+            "--skill-dir", str(skill),
+            "--output-dir", str(output),
+        ],
+        check=True,
+        env=environment,
+    )
+
+
 class ReleaseArchiveTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "PowerShell validation runs on Windows")
     def test_windows_installer_parses(self) -> None:
@@ -63,24 +94,9 @@ class ReleaseArchiveTests(unittest.TestCase):
             temporary = Path(temporary)
             binary = temporary / "lspctl"
             binary.write_bytes(b"test lspctl binary\n")
-            skill = temporary / "skill"
-            skill.mkdir()
-            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            skill = skill_fixture(temporary)
             release = temporary / "release"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(ARCHIVE),
-                    "--binary", str(binary),
-                    "--target", target,
-                    "--version", "1.2.3",
-                    "--commit", "0123456789abcdef",
-                    "--rust-version", "rustc 1.89.0",
-                    "--skill-dir", str(skill),
-                    "--output-dir", str(release),
-                ],
-                check=True,
-            )
+            build_release_archive(binary, target, skill, release)
             fake_bin = temporary / "bin"
             fake_bin.mkdir()
             curl = fake_bin / "curl"
@@ -149,35 +165,13 @@ class ReleaseArchiveTests(unittest.TestCase):
     def test_archives_contain_a_verified_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             temporary = Path(temporary)
-            skill = temporary / "skill"
-            skill.mkdir()
-            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            skill = skill_fixture(temporary)
 
             for target, extension in (("x86_64-unknown-linux-gnu", "tar.gz"), ("x86_64-pc-windows-msvc", "zip")):
                 binary = temporary / ("lspctl.exe" if "windows" in target else "lspctl")
                 binary.write_bytes(b"production binary\n")
                 output = temporary / target
-                subprocess.run(
-                    [
-                        sys.executable,
-                        str(ARCHIVE),
-                        "--binary",
-                        str(binary),
-                        "--target",
-                        target,
-                        "--version",
-                        "1.2.3",
-                        "--commit",
-                        "0123456789abcdef",
-                        "--rust-version",
-                        "rustc 1.89.0",
-                        "--skill-dir",
-                        str(skill),
-                        "--output-dir",
-                        str(output),
-                    ],
-                    check=True,
-                )
+                build_release_archive(binary, target, skill, output)
                 archive = output / f"lspctl-v1.2.3-{target}.{extension}"
                 prefix = f"lspctl-v1.2.3-{target}"
                 if extension == "zip":
@@ -204,13 +198,15 @@ class ReleaseArchiveTests(unittest.TestCase):
             temporary = Path(temporary)
             binary = temporary / "lspctl"
             binary.write_bytes(b"production binary\n")
-            skill = temporary / "skill"
-            skill.mkdir()
-            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
-            base = [sys.executable, str(ARCHIVE), "--binary", str(binary), "--target", "x86_64-unknown-linux-gnu", "--version", "1.2.3", "--commit", "0123456789abcdef", "--rust-version", "rustc 1.89.0", "--skill-dir", str(skill)]
+            skill = skill_fixture(temporary)
             first, second = temporary / "first", temporary / "second"
-            subprocess.run([*base, "--output-dir", str(first)], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": "315532800"})
-            subprocess.run([*base, "--output-dir", str(second)], check=True, env={**os.environ, "SOURCE_DATE_EPOCH": "315532800"})
+            epoch = {**os.environ, "SOURCE_DATE_EPOCH": "315532800"}
+            build_release_archive(
+                binary, "x86_64-unknown-linux-gnu", skill, first, epoch
+            )
+            build_release_archive(
+                binary, "x86_64-unknown-linux-gnu", skill, second, epoch
+            )
             archive = first / "lspctl-v1.2.3-x86_64-unknown-linux-gnu.tar.gz"
             self.assertEqual(archive.read_bytes(), (second / archive.name).read_bytes())
             checksum = archive.with_suffix(".gz.sha256")
@@ -238,9 +234,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             binary.write_bytes(b"production binary\n")
             binary_link = temporary / "lspctl-link"
             binary_link.symlink_to(binary)
-            skill = temporary / "skill"
-            skill.mkdir()
-            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            skill = skill_fixture(temporary)
             skill_link = temporary / "skill-link"
             skill_link.symlink_to(skill)
             output = temporary / "out"
@@ -287,25 +281,10 @@ class ReleaseArchiveTests(unittest.TestCase):
             temporary = Path(temporary)
             binary = temporary / "lspctl"
             binary.write_bytes(b"production binary\n")
-            skill = temporary / "skill"
-            skill.mkdir()
-            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            skill = skill_fixture(temporary)
             output = temporary / "out"
             target = "x86_64-unknown-linux-gnu"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(ARCHIVE),
-                    "--binary", str(binary),
-                    "--target", target,
-                    "--version", "1.2.3",
-                    "--commit", "0123456789abcdef",
-                    "--rust-version", "rustc 1.89.0",
-                    "--skill-dir", str(skill),
-                    "--output-dir", str(output),
-                ],
-                check=True,
-            )
+            build_release_archive(binary, target, skill, output)
             original = output / f"lspctl-v1.2.3-{target}.tar.gz"
             tampered = temporary / original.name
             with tarfile.open(original, "r:gz") as source, tarfile.open(tampered, "w:gz") as destination:

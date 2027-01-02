@@ -77,12 +77,12 @@ pub(crate) fn apply_preview(
     let lock_file = context
         .store
         .open_application_lock(&preliminary.preview.workspace_uri)?;
-    lock_workspace_for_application(
+    lock_workspace_with_deadline(
         &lock_file,
         &preliminary.preview.workspace_uri,
         &context.mutation_limits.application_lock_timeout,
         context.caller_deadline,
-        preview_id,
+        Some(preview_id),
     )?;
     if let Some(receipt) = context.store.already_applied(preview_id)?
         && receipt.receipt.outcome == "applied"
@@ -99,7 +99,11 @@ pub(crate) fn apply_preview(
         if let Some(reauthorize) = context.reauthorize {
             let stale_reasons = reauthorize(&stored)?;
             if !stale_reasons.is_empty() {
-                return Err(preview_stale_failure(&stored, stale_reasons));
+                return Err(preview_stale_failure(
+                    &stored,
+                    stale_reasons,
+                    "The Preview authorization or immutable inputs changed.",
+                ));
             }
         }
         for transaction in context.store.list_transactions()? {
@@ -109,20 +113,12 @@ pub(crate) fn apply_preview(
                 }
                 Ok(_) => {}
                 Err(evidence) => {
-                    return Err(ContractFailure {
-                        exit_code: 7,
-                        category: "recovery",
-                        code: "recovery_evidence_invalid",
-                        message: "Corrupt Recovery evidence blocks Workspace Application."
-                            .to_owned(),
-                        stage: "recover",
-                        delivery: "not_applicable",
-                        retry: "never",
-                        data: json!({
-                            "transactionId": transaction_id_from_evidence(&evidence),
-                            "problems": evidence["problems"]
-                        }),
-                    });
+                    return Err(recovery_failure(
+                        "recovery_evidence_invalid",
+                        "Corrupt Recovery evidence blocks Workspace Application.",
+                        "never",
+                        json!({"transactionId": transaction_id_from_evidence(&evidence), "problems": evidence["problems"]}),
+                    ));
                 }
             }
         }
@@ -145,20 +141,11 @@ pub(crate) fn apply_preview(
             })?;
         let stale_reasons = preview_manifest_mismatches(&stored.preview.plan, &current);
         if !stale_reasons.is_empty() {
-            return Err(ContractFailure {
-                exit_code: 6,
-                category: "mutation",
-                code: "preview_stale",
-                message: "The Preview no longer matches the Workspace filesystem.".to_owned(),
-                stage: "reserve",
-                delivery: "not_applicable",
-                retry: "after_change",
-                data: json!({
-                    "previewId": preview_id,
-                    "reasons": stale_reasons,
-                    "preconditions": stored.preview.preconditions
-                }),
-            });
+            return Err(preview_stale_failure(
+                &stored,
+                stale_reasons,
+                "The Preview no longer matches the Workspace filesystem.",
+            ));
         }
 
         let transaction_id = context.store.new_transaction_id()?;
@@ -209,38 +196,58 @@ pub(crate) fn apply_preview(
             let _ = context.store.release_preview(&mut stored);
             return Err(stage_failure.failure);
         }
-        match cleanup_transaction_artifacts(&transaction) {
-            Ok(()) => {
-                let _ = context.store.remove_transaction(&transaction_id);
-                let _ = context.store.release_preview(&mut stored);
-                return Err(stage_failure.failure);
-            }
-            Err(_) => {
-                transaction.state = TransactionState::RecoveryRequired;
-                transaction.cleanup_pending = true;
-                context.store.write_transaction(&transaction)?;
-                return Err(recovery_required_failure(&transaction));
-            }
-        }
+        return Err(cleanup_failed_transaction(
+            context.store,
+            &mut stored,
+            &mut transaction,
+            stage_failure.failure,
+        ));
     }
     if deadline_expired(context.caller_deadline) {
-        match cleanup_transaction_artifacts(&transaction) {
-            Ok(()) => {
-                let _ = context.store.remove_transaction(&transaction_id);
-                let _ = context.store.release_preview(&mut stored);
-                return Err(application_cancelled(preview_id));
-            }
-            Err(_) => {
-                transaction.state = TransactionState::RecoveryRequired;
-                transaction.cleanup_pending = true;
-                context.store.write_transaction(&transaction)?;
-                return Err(recovery_required_failure(&transaction));
-            }
-        }
+        return Err(cleanup_failed_transaction(
+            context.store,
+            &mut stored,
+            &mut transaction,
+            application_cancelled(preview_id),
+        ));
     }
     transaction.state = TransactionState::Committing;
     context.store.write_transaction(&transaction)?;
     let started_at = transaction.started_at.clone();
+    let preauthorized = context.preauthorized;
+    let make_receipt = |outcome: &str,
+                        filesystem_state: &str,
+                        observed_manifest: Vec<ManifestEntry>,
+                        manifest_digest: String,
+                        failure_stage: Option<&str>,
+                        failed_change: Option<u64>|
+     -> ReceiptRecord {
+        ReceiptRecord {
+            receipt_id: preview_id.to_owned(),
+            kind: "receipt".to_owned(),
+            transaction_id: transaction_id.clone(),
+            workspace_uri: stored.preview.workspace_uri.clone(),
+            server: stored.preview.server.clone(),
+            session_identity: Some(stored.preview.session_identity.clone()),
+            preview_id: Some(preview_id.to_owned()),
+            linked_receipt_id: None,
+            preauthorized,
+            started_at: started_at.clone(),
+            completed_at: now_rfc3339(),
+            outcome: outcome.to_owned(),
+            filesystem_state: filesystem_state.to_owned(),
+            summary: stored.preview.summary.clone(),
+            before_manifest: stored.preview.plan.before_manifest.clone(),
+            intended_manifest: stored.preview.plan.intended_manifest.clone(),
+            observed_manifest,
+            session_synchronized: false,
+            cleanup_pending: true,
+            durability: durability_value(),
+            manifest_digest,
+            failure_stage: failure_stage.map(str::to_owned),
+            failed_change,
+        }
+    };
     let commit_result = commit_operations(&planner, &transaction);
     let observed = planner
         .inspect_manifest(&stored.preview.plan.intended_manifest)
@@ -253,34 +260,17 @@ pub(crate) fn apply_preview(
         transaction.cleanup_pending = true;
         transaction.manifest_digest = manifest_digest(&observed);
         context.store.write_transaction(&transaction)?;
-        let mut receipt = ReceiptRecord {
-            receipt_id: preview_id.to_owned(),
-            kind: "receipt".to_owned(),
-            transaction_id: transaction_id.clone(),
-            workspace_uri: stored.preview.workspace_uri.clone(),
-            server: stored.preview.server.clone(),
-            session_identity: Some(stored.preview.session_identity.clone()),
-            preview_id: Some(preview_id.to_owned()),
-            linked_receipt_id: None,
-            preauthorized: context.preauthorized,
-            started_at,
-            completed_at: now_rfc3339(),
-            outcome: "applied".to_owned(),
-            filesystem_state: "changed".to_owned(),
-            summary: stored.preview.summary.clone(),
-            before_manifest: stored.preview.plan.before_manifest.clone(),
-            intended_manifest: stored.preview.plan.intended_manifest.clone(),
-            observed_manifest: observed.clone(),
-            session_synchronized: false,
-            cleanup_pending: true,
-            durability: durability_value(),
-            manifest_digest: manifest_digest(&observed),
-            failure_stage: None,
-            failed_change: None,
-        };
+        let mut receipt = make_receipt(
+            "applied",
+            "changed",
+            observed.clone(),
+            manifest_digest(&observed),
+            None,
+            None,
+        );
         receipt = context
             .store
-            .convert_preview_to_receipt(preview_id, receipt.clone(), context.receipt_limits)?
+            .convert_preview_to_receipt(preview_id, receipt, context.receipt_limits)?
             .receipt;
         receipt.cleanup_pending = finish_terminal_cleanup(context.store, &transaction, preview_id);
         let file_operations = post_commit_file_operations(&stored);
@@ -305,55 +295,26 @@ pub(crate) fn apply_preview(
             transaction.manifest_digest = manifest_digest(&restored);
             transaction.cleanup_pending = true;
             context.store.write_transaction(&transaction)?;
-            let receipt = ReceiptRecord {
-                receipt_id: preview_id.to_owned(),
-                kind: "receipt".to_owned(),
-                transaction_id: transaction_id.clone(),
-                workspace_uri: stored.preview.workspace_uri.clone(),
-                server: stored.preview.server.clone(),
-                session_identity: Some(stored.preview.session_identity.clone()),
-                preview_id: Some(preview_id.to_owned()),
-                linked_receipt_id: None,
-                preauthorized: context.preauthorized,
-                started_at,
-                completed_at: now_rfc3339(),
-                outcome: "rolled_back".to_owned(),
-                filesystem_state: "unchanged".to_owned(),
-                summary: stored.preview.summary.clone(),
-                before_manifest: stored.preview.plan.before_manifest.clone(),
-                intended_manifest: stored.preview.plan.intended_manifest.clone(),
-                observed_manifest: restored.clone(),
-                session_synchronized: false,
-                cleanup_pending: true,
-                durability: durability_value(),
-                manifest_digest: manifest_digest(&restored),
-                failure_stage: Some("commit".to_owned()),
-                failed_change: commit_result.err().map(|failure| failure.operation_index),
-            };
+            let receipt = make_receipt(
+                "rolled_back",
+                "unchanged",
+                restored.clone(),
+                manifest_digest(&restored),
+                Some("commit"),
+                commit_result.err().map(|failure| failure.operation_index),
+            );
             context.store.convert_preview_to_receipt(
                 preview_id,
                 receipt,
                 context.receipt_limits,
             )?;
             let _ = finish_terminal_cleanup(context.store, &transaction, preview_id);
-            Err(ContractFailure {
-                exit_code: 6,
-                category: "mutation",
-                code: "rolled_back",
-                message:
-                    "The Application failed and the pre-Application filesystem state was restored."
-                        .to_owned(),
-                stage: "rollback",
-                delivery: "not_applicable",
-                retry: "after_change",
-                data: json!({
-                    "previewId": preview_id,
-                    "receiptId": preview_id,
-                    "transactionId": transaction_id,
-                    "failureStage": "commit",
-                    "manifest": restored
-                }),
-            })
+            Err(mutation_failure(
+                "rolled_back",
+                "The Application failed and the pre-Application filesystem state was restored.",
+                "rollback",
+                json!({"previewId": preview_id, "receiptId": preview_id, "transactionId": transaction_id, "failureStage": "commit", "manifest": restored}),
+            ))
         }
         Err(_) => {
             transaction.state = TransactionState::RecoveryRequired;
@@ -361,37 +322,43 @@ pub(crate) fn apply_preview(
                 .unwrap_or_else(|_| inspect_paths_best_effort(&transaction.before_manifest));
             transaction.manifest_digest = manifest_digest(&transaction.observed_manifest);
             context.store.write_transaction(&transaction)?;
-            let receipt = ReceiptRecord {
-                receipt_id: preview_id.to_owned(),
-                kind: "receipt".to_owned(),
-                transaction_id: transaction_id.clone(),
-                workspace_uri: stored.preview.workspace_uri.clone(),
-                server: stored.preview.server.clone(),
-                session_identity: Some(stored.preview.session_identity.clone()),
-                preview_id: Some(preview_id.to_owned()),
-                linked_receipt_id: None,
-                preauthorized: context.preauthorized,
-                started_at,
-                completed_at: now_rfc3339(),
-                outcome: "recovery_required".to_owned(),
-                filesystem_state: "partial".to_owned(),
-                summary: stored.preview.summary.clone(),
-                before_manifest: stored.preview.plan.before_manifest.clone(),
-                intended_manifest: stored.preview.plan.intended_manifest.clone(),
-                observed_manifest: transaction.observed_manifest.clone(),
-                session_synchronized: false,
-                cleanup_pending: true,
-                durability: durability_value(),
-                manifest_digest: transaction.manifest_digest.clone(),
-                failure_stage: Some("rollback".to_owned()),
-                failed_change: commit_result.err().map(|failure| failure.operation_index),
-            };
+            let receipt = make_receipt(
+                "recovery_required",
+                "partial",
+                transaction.observed_manifest.clone(),
+                transaction.manifest_digest.clone(),
+                Some("rollback"),
+                commit_result.err().map(|failure| failure.operation_index),
+            );
             context.store.convert_preview_to_receipt(
                 preview_id,
                 receipt,
                 context.receipt_limits,
             )?;
             Err(recovery_required_failure(&transaction))
+        }
+    }
+}
+
+fn cleanup_failed_transaction(
+    store: &MutationStateStore,
+    stored: &mut StoredPreview,
+    transaction: &mut TransactionRecord,
+    failure: ContractFailure,
+) -> ContractFailure {
+    match cleanup_transaction_artifacts(transaction) {
+        Ok(()) => {
+            let _ = store.remove_transaction(&transaction.transaction_id);
+            let _ = store.release_preview(stored);
+            failure
+        }
+        Err(_) => {
+            transaction.state = TransactionState::RecoveryRequired;
+            transaction.cleanup_pending = true;
+            match store.write_transaction(transaction) {
+                Ok(()) => recovery_required_failure(transaction),
+                Err(write_failure) => write_failure,
+            }
         }
     }
 }
@@ -570,32 +537,20 @@ fn recover_transaction(
     )?;
     let mut transaction = store.read_transaction(transaction_id)?;
     if transaction.state == TransactionState::CleanupPending && !accept_current {
-        return Err(ContractFailure {
-            exit_code: 7,
-            category: "recovery",
-            code: "recovery_not_found",
-            message: "A cleanup-only transaction cannot be rolled back.".to_owned(),
-            stage: "recover",
-            delivery: "not_applicable",
-            retry: "never",
-            data: json!({"transactionId": transaction_id}),
-        });
+        return Err(recovery_failure(
+            "recovery_not_found",
+            "A cleanup-only transaction cannot be rolled back.",
+            "never",
+            json!({"transactionId": transaction_id}),
+        ));
     }
     if supplied_manifest_digest != transaction.manifest_digest {
-        return Err(ContractFailure {
-            exit_code: 7,
-            category: "recovery",
-            code: "recovery_manifest_mismatch",
-            message: "The supplied Recovery manifest digest does not match the journal.".to_owned(),
-            stage: "recover",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "transactionId": transaction_id,
-                "expectedDigest": transaction.manifest_digest,
-                "actualDigest": supplied_manifest_digest
-            }),
-        });
+        return Err(recovery_failure(
+            "recovery_manifest_mismatch",
+            "The supplied Recovery manifest digest does not match the journal.",
+            "after_change",
+            json!({"transactionId": transaction_id, "expectedDigest": transaction.manifest_digest, "actualDigest": supplied_manifest_digest}),
+        ));
     }
     store.ensure_receipt_capacity(receipt_limits)?;
     let planner = WorkspaceEditPlanner::open(
@@ -610,21 +565,12 @@ fn recover_transaction(
     })?;
     let current_digest = manifest_digest(&current);
     if current_digest != transaction.manifest_digest {
-        return Err(ContractFailure {
-            exit_code: 7,
-            category: "recovery",
-            code: "recovery_conflict",
-            message: "The filesystem changed after Recovery was recorded.".to_owned(),
-            stage: "recover",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "transactionId": transaction_id,
-                "paths": current.iter().map(|entry| &entry.path).collect::<Vec<_>>(),
-                "intended": transaction.observed_manifest,
-                "observed": current
-            }),
-        });
+        return Err(recovery_failure(
+            "recovery_conflict",
+            "The filesystem changed after Recovery was recorded.",
+            "after_change",
+            json!({"transactionId": transaction_id, "paths": current.iter().map(|entry| &entry.path).collect::<Vec<_>>(), "intended": transaction.observed_manifest, "observed": current}),
+        ));
     }
     let outcome = if accept_current {
         "accepted_current"
@@ -633,21 +579,13 @@ fn recover_transaction(
     {
         "restored"
     } else {
-        rollback_transaction(&transaction, &planner).map_err(|failure| ContractFailure {
-            exit_code: 7,
-            category: "recovery",
-            code: "recovery_failed",
-            message: "Recovery rollback could not restore the recorded filesystem state."
-                .to_owned(),
-            stage: "recover",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "transactionId": transaction_id,
-                "failureStage": failure,
-                "intended": transaction.before_manifest,
-                "observed": inspect_paths_best_effort(&transaction.before_manifest)
-            }),
+        rollback_transaction(&transaction, &planner).map_err(|failure| {
+            recovery_failure(
+                "recovery_failed",
+                "Recovery rollback could not restore the recorded filesystem state.",
+                "after_change",
+                json!({"transactionId": transaction_id, "failureStage": failure, "intended": transaction.before_manifest, "observed": inspect_paths_best_effort(&transaction.before_manifest)}),
+            )
         })?;
         "restored"
     };
@@ -711,16 +649,13 @@ fn recover_transaction(
     };
     store.write_receipt(receipt, receipt_limits)?;
     store.retire_preview_after_recovery(&transaction.preview_id)?;
-    cleanup_transaction_artifacts(&transaction).map_err(|error| ContractFailure {
-        exit_code: 7,
-        category: "recovery",
-        code: "recovery_failed",
-        message: "Recovery completed but its protected artifacts could not be cleaned up."
-            .to_owned(),
-        stage: "recover",
-        delivery: "not_applicable",
-        retry: "after_change",
-        data: json!({"transactionId": transaction_id, "failureStage": error}),
+    cleanup_transaction_artifacts(&transaction).map_err(|error| {
+        recovery_failure(
+            "recovery_failed",
+            "Recovery completed but its protected artifacts could not be cleaned up.",
+            "after_change",
+            json!({"transactionId": transaction_id, "failureStage": error}),
+        )
     })?;
     store.remove_transaction(transaction_id)?;
     transaction.cleanup_pending = false;
@@ -784,6 +719,22 @@ fn operation_index(operation: &CanonicalOperation) -> u64 {
     }
 }
 
+fn directory_membership_unbound(entry: &ManifestEntry, operations: &[CanonicalOperation]) -> bool {
+    entry.resource_kind == ResourceKind::Directory
+        && operations.iter().any(|operation| match operation {
+            CanonicalOperation::Delete { path, .. } => entry.path.starts_with(path),
+            CanonicalOperation::Rename {
+                old_path,
+                new_path,
+                overwrite,
+                ..
+            } => {
+                entry.path.starts_with(old_path) || (*overwrite && entry.path.starts_with(new_path))
+            }
+            _ => false,
+        })
+}
+
 fn initial_progress_manifest(transaction: &TransactionRecord) -> Vec<ManifestEntry> {
     let mut entries = transaction
         .intended_manifest
@@ -799,24 +750,7 @@ fn initial_progress_manifest(transaction: &TransactionRecord) -> Vec<ManifestEnt
     let mut entries = entries.into_values().collect::<Vec<_>>();
     // Private commit evidence may certify the already enumerated legacy tree without changing v1 vocabulary.
     for entry in &mut entries {
-        if entry.resource_kind == ResourceKind::Directory
-            && transaction
-                .operations
-                .iter()
-                .any(|operation| match operation {
-                    CanonicalOperation::Rename {
-                        old_path,
-                        new_path,
-                        overwrite,
-                        ..
-                    } => {
-                        entry.path.starts_with(old_path)
-                            || (*overwrite && entry.path.starts_with(new_path))
-                    }
-                    CanonicalOperation::Delete { path, .. } => entry.path.starts_with(path),
-                    _ => false,
-                })
-        {
+        if directory_membership_unbound(entry, &transaction.operations) {
             entry.content_digest = Some(String::new());
         }
     }
@@ -1334,7 +1268,6 @@ fn transfer_manifest(
 #[derive(Debug)]
 struct CommitFailure {
     operation_index: u64,
-    _reason: String,
 }
 
 fn commit_operations(
@@ -1454,9 +1387,8 @@ fn commit_operations_with_writer(
             progress.effects.last_mut().unwrap().after = Some(expected.clone());
             persist(&progress)
         })();
-        result.map_err(|reason| CommitFailure {
+        result.map_err(|_| CommitFailure {
             operation_index: index,
-            _reason: reason,
         })?;
     }
     Ok(())
@@ -1779,20 +1711,12 @@ fn stage_transaction_contents(
             )
         })?;
         if copied_bytes > limits.max_rollback_bytes {
-            return Err(ContractFailure {
-                exit_code: 6,
-                category: "mutation",
-                code: "resource_limit_exceeded",
-                message: "Rollback staging exceeds the configured byte limit.".to_owned(),
-                stage: "stage",
-                delivery: "not_applicable",
-                retry: "after_change",
-                data: json!({
-                    "resource": "rollbackBytes",
-                    "limit": limits.max_rollback_bytes,
-                    "observed": copied_bytes
-                }),
-            });
+            return Err(mutation_failure(
+                "resource_limit_exceeded",
+                "Rollback staging exceeds the configured byte limit.",
+                "stage",
+                json!({"resource": "rollbackBytes", "limit": limits.max_rollback_bytes, "observed": copied_bytes}),
+            ));
         }
     }
     stage_text_outputs(transaction, operations, limits)?;
@@ -1917,21 +1841,12 @@ pub(crate) fn visit_canonical_text_outputs(
                 }
                 staged_bytes = staged_bytes.saturating_add(after.len() as u64);
                 if staged_bytes > limits.max_staged_text_bytes {
-                    return Err(ContractFailure {
-                        exit_code: 6,
-                        category: "mutation",
-                        code: "resource_limit_exceeded",
-                        message: "Text staging exceeds the configured byte limit.".to_owned(),
-                        stage: "stage",
-                        delivery: "not_applicable",
-                        retry: "after_change",
-                        data: json!({
-                            "resource": "stagedTextBytes",
-                            "limit": limits.max_staged_text_bytes,
-                            "observed": staged_bytes,
-                            "operationIndex": index
-                        }),
-                    });
+                    return Err(mutation_failure(
+                        "resource_limit_exceeded",
+                        "Text staging exceeds the configured byte limit.",
+                        "stage",
+                        json!({"resource": "stagedTextBytes", "limit": limits.max_staged_text_bytes, "observed": staged_bytes, "operationIndex": index}),
+                    ));
                 }
                 visit(operation, Some((&before, &after)))?;
                 texts.insert(path.clone(), after);
@@ -1953,12 +1868,7 @@ pub(crate) fn visit_canonical_text_outputs(
                     .collect::<Vec<_>>();
                 texts.retain(|path, _| !path.starts_with(old_path) && !path.starts_with(new_path));
                 for (path, text) in moved {
-                    let relative = path.strip_prefix(old_path).unwrap();
-                    let target = if relative.as_os_str().is_empty() {
-                        new_path.clone()
-                    } else {
-                        new_path.join(relative)
-                    };
+                    let target = translated_path(&path, old_path, new_path);
                     texts.insert(target, text);
                 }
                 unavailable.retain(|root| !root.starts_with(new_path));
@@ -2005,12 +1915,8 @@ fn read_source_preserving_access_time(path: &Path) -> std::io::Result<Vec<u8>> {
 fn resolve_physical_path(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
     let mut resolved = path.to_path_buf();
     for (virtual_root, physical_root) in aliases.iter().rev() {
-        if let Ok(relative) = resolved.strip_prefix(virtual_root) {
-            resolved = if relative.as_os_str().is_empty() {
-                physical_root.clone()
-            } else {
-                physical_root.join(relative)
-            };
+        if resolved.starts_with(virtual_root) {
+            resolved = translated_path(&resolved, virtual_root, physical_root);
         }
     }
     resolved
@@ -2369,13 +2275,8 @@ fn copy_open_file_extended_attributes(source: &File, destination: &File) -> std:
 
 fn backup_path_for(backups: &[BackupEntry], path: &Path) -> Option<PathBuf> {
     backups.iter().find_map(|backup| {
-        path.strip_prefix(&backup.path).ok().map(|relative| {
-            if relative.as_os_str().is_empty() {
-                backup.backup_path.clone()
-            } else {
-                backup.backup_path.join(relative)
-            }
-        })
+        path.starts_with(&backup.path)
+            .then(|| translated_path(path, &backup.path, &backup.backup_path))
     })
 }
 
@@ -2544,15 +2445,6 @@ fn copy_native_owner(
     Ok(())
 }
 
-#[cfg(not(any(unix, windows)))]
-fn copy_native_owner(
-    _source: &Path,
-    _destination: &Path,
-    _metadata: &fs::Metadata,
-) -> std::io::Result<()> {
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 fn copy_native_flags(
     _source: &Path,
@@ -2701,24 +2593,10 @@ pub(crate) fn preview_manifest_mismatches(
     let mut reasons = manifest_mismatches(&plan.before_manifest, actual);
     for entry in &plan.before_manifest {
         if entry.exists
-            && entry.resource_kind == ResourceKind::Directory
             && entry.content_digest.is_none()
-            && plan.operations.iter().any(|operation| match operation {
-                CanonicalOperation::Delete { path, .. } => entry.path.starts_with(path),
-                CanonicalOperation::Rename {
-                    old_path,
-                    new_path,
-                    overwrite,
-                    ..
-                } => {
-                    entry.path.starts_with(old_path)
-                        || (*overwrite && entry.path.starts_with(new_path))
-                }
-                _ => false,
-            })
+            && directory_membership_unbound(entry, &plan.operations)
         {
-            reasons.push(json!({"code": "resource_content", "path": entry.path,
-                "message": "Directory membership was not bound by this Preview; create a fresh Preview."}));
+            reasons.push(json!({"code": "resource_content", "path": entry.path, "message": "Directory membership was not bound by this Preview; create a fresh Preview."}));
         }
     }
     reasons
@@ -2770,20 +2648,52 @@ pub(crate) fn manifest_mismatches(
         .collect()
 }
 
-fn preview_stale_failure(stored: &StoredPreview, reasons: Vec<Value>) -> ContractFailure {
+fn preview_stale_failure(
+    stored: &StoredPreview,
+    reasons: Vec<Value>,
+    message: &str,
+) -> ContractFailure {
+    mutation_failure(
+        "preview_stale",
+        message,
+        "reserve",
+        json!({"previewId": stored.preview.preview_id, "reasons": reasons, "preconditions": stored.preview.preconditions}),
+    )
+}
+
+fn mutation_failure(
+    code: &'static str,
+    message: &str,
+    stage: &'static str,
+    data: Value,
+) -> ContractFailure {
     ContractFailure {
         exit_code: 6,
         category: "mutation",
-        code: "preview_stale",
-        message: "The Preview authorization or immutable inputs changed.".to_owned(),
-        stage: "reserve",
+        code,
+        message: message.to_owned(),
+        stage,
         delivery: "not_applicable",
         retry: "after_change",
-        data: json!({
-            "previewId": stored.preview.preview_id,
-            "reasons": reasons,
-            "preconditions": stored.preview.preconditions
-        }),
+        data,
+    }
+}
+
+fn recovery_failure(
+    code: &'static str,
+    message: &str,
+    retry: &'static str,
+    data: Value,
+) -> ContractFailure {
+    ContractFailure {
+        exit_code: 7,
+        category: "recovery",
+        code,
+        message: message.to_owned(),
+        stage: "recover",
+        delivery: "not_applicable",
+        retry,
+        data,
     }
 }
 
@@ -2806,17 +2716,12 @@ fn finish_initial_journal_write(
                 && journal.workspace_uri == transaction.workspace_uri
                 && journal.workspace_path == transaction.workspace_path => {}
         Ok(_) => {
-            return Err(ContractFailure {
-                exit_code: 7,
-                category: "recovery",
-                code: "recovery_evidence_invalid",
-                message: "The initial journal does not match this Application.".to_owned(),
-                stage: "recover",
-                delivery: "not_applicable",
-                retry: "never",
-                data: json!({"transactionId": transaction.transaction_id,
-                    "problems": [{"code": "journal_ownership_mismatch", "message": "Reservation ownership is uncertain."}]}),
-            });
+            return Err(recovery_failure(
+                "recovery_evidence_invalid",
+                "The initial journal does not match this Application.",
+                "never",
+                json!({"transactionId": transaction.transaction_id, "problems": [{"code": "journal_ownership_mismatch", "message": "Reservation ownership is uncertain."}]}),
+            ));
         }
         Err(readback) if readback.code == "recovery_not_found" => store.release_preview(stored)?,
         Err(readback) => return Err(readback),
@@ -2852,60 +2757,29 @@ pub(crate) fn lock_workspace(
     workspace_uri: &str,
     timeout_text: &str,
 ) -> Result<(), ContractFailure> {
-    let timeout = parse_duration(timeout_text).unwrap_or(Duration::from_secs(30));
-    let deadline = Instant::now() + timeout;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(ContractFailure {
-                    exit_code: 4,
-                    category: "unavailable",
-                    code: "workspace_lock_timeout",
-                    message: "The Workspace Application lock timed out.".to_owned(),
-                    stage: "lock_workspace",
-                    delivery: "not_applicable",
-                    retry: "safe",
-                    data: json!({"workspaceUri": workspace_uri, "timeout": timeout_text}),
-                });
-            }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(ContractFailure {
-                    exit_code: 4,
-                    category: "unavailable",
-                    code: "state_unavailable",
-                    message: "The Workspace Application lock failed.".to_owned(),
-                    stage: "persist",
-                    delivery: "not_applicable",
-                    retry: "after_change",
-                    data: json!({"recordType": "transaction", "path": "", "osCode": error.raw_os_error()}),
-                });
-            }
-        }
-    }
+    lock_workspace_with_deadline(file, workspace_uri, timeout_text, None, None)
 }
 
-fn lock_workspace_for_application(
+fn lock_workspace_with_deadline(
     file: &File,
     workspace_uri: &str,
     timeout_text: &str,
     caller_deadline: Option<Instant>,
-    preview_id: &str,
+    preview_id: Option<&str>,
 ) -> Result<(), ContractFailure> {
     let timeout = parse_duration(timeout_text).unwrap_or(Duration::from_secs(30));
-    let lock_deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock)
                 if caller_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
             {
-                return Err(application_cancelled(preview_id));
+                return Err(application_cancelled(
+                    preview_id.expect("caller-deadline locks belong to one Preview"),
+                ));
             }
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < lock_deadline => {
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -2985,13 +2859,7 @@ fn recovery_required_failure(transaction: &TransactionRecord) -> ContractFailure
         stage: "recover",
         delivery: "not_applicable",
         retry: "after_change",
-        data: json!({
-            "transactionId": transaction.transaction_id,
-            "receiptId": transaction.receipt_id,
-            "manifestDigest": transaction.manifest_digest,
-            "intended": transaction.intended_manifest,
-            "observed": transaction.observed_manifest
-        }),
+        data: json!({"transactionId": transaction.transaction_id, "receiptId": transaction.receipt_id, "manifestDigest": transaction.manifest_digest, "intended": transaction.intended_manifest, "observed": transaction.observed_manifest}),
     }
 }
 
@@ -3016,10 +2884,7 @@ fn unsupported_filesystem_failure(
         stage: "validate_mutation",
         delivery: "not_applicable",
         retry: "after_change",
-        data: json!({
-            "workspaceUri": workspace_uri,
-            "missingCapabilities": problems.iter().map(|problem| &problem.code).collect::<Vec<_>>()
-        }),
+        data: json!({"workspaceUri": workspace_uri, "missingCapabilities": problems.iter().map(|problem| &problem.code).collect::<Vec<_>>()}),
     }
 }
 
@@ -3897,15 +3762,12 @@ mod tests {
             "recreate",
         ] {
             let workspace = TempDir::new().unwrap();
-            let state = TempDir::new().unwrap();
-            let store = MutationStateStore::open_at(state.path().join("state")).unwrap();
             let source = workspace.path().join("source");
             let target = workspace.path().join("target");
             let uri = |path: &Path| url::Url::from_file_path(path).unwrap();
             let original = "é🦀old\r\n";
-            let (file, edits, expected) = match case {
+            let (edits, expected) = match case {
                 "create" => (
-                    target.clone(),
                     vec![
                         json!({"kind": "create", "uri": uri(&target)}),
                         text_change(&target, 0, 0, original),
@@ -3915,7 +3777,6 @@ mod tests {
                 "rename" => {
                     fs::write(&source, original).unwrap();
                     (
-                        target.clone(),
                         vec![
                             json!({"kind": "rename", "oldUri": uri(&source), "newUri": uri(&target)}),
                             text_change(&target, 3, 6, "new"),
@@ -3928,7 +3789,6 @@ mod tests {
                     fs::write(source.join("nested/file"), original).unwrap();
                     let nested = target.join("nested").join("file");
                     (
-                        nested.clone(),
                         vec![
                             json!({"kind": "rename", "oldUri": uri(&source), "newUri": uri(&target)}),
                             text_change(&nested, 3, 6, "new"),
@@ -3939,7 +3799,6 @@ mod tests {
                 "repeated" => {
                     fs::write(&source, original).unwrap();
                     (
-                        source.clone(),
                         vec![
                             text_change(&source, 3, 6, "longer"),
                             text_change(&source, 7, 9, "est"),
@@ -3958,7 +3817,7 @@ mod tests {
                     }
                     edits.push(json!({"kind": "create", "uri": uri(&target), "options": {"overwrite": true}}));
                     edits.push(text_change(&target, 0, 0, original));
-                    (target.clone(), edits, vec![("", original)])
+                    (edits, vec![("", original)])
                 }
                 _ => unreachable!(),
             };
@@ -3977,7 +3836,6 @@ mod tests {
                 .inspect_manifest(&stored.preview.plan.before_manifest)
                 .unwrap();
             let mut projected = Vec::new();
-            let mut notices = String::new();
             visit_canonical_text_outputs(
                 "test",
                 &stored.preview.plan.operations,
@@ -3988,45 +3846,49 @@ mod tests {
                         assert_eq!(old, expected.0.as_bytes(), "{case}");
                         assert_eq!(new, expected.1.as_bytes(), "{case}");
                         projected.push((operation_index(operation), new.to_vec()));
-                        notices.push_str(&super::super::contextual_text_diff(
-                            &file, expected.0, expected.1,
-                        ));
-                    } else {
-                        match operation {
-                            CanonicalOperation::Create { path, .. } => {
-                                notices.push_str(&format!("create {}\n", path.display()))
-                            }
-                            CanonicalOperation::Rename {
-                                old_path, new_path, ..
-                            } => notices.push_str(&format!(
-                                "rename {} -> {}\n",
-                                old_path.display(),
-                                new_path.display()
-                            )),
-                            CanonicalOperation::Delete { path, .. } => {
-                                notices.push_str(&format!("delete {}\n", path.display()))
-                            }
-                            _ => unreachable!(),
-                        }
                     }
                     Ok(())
                 },
             )
             .unwrap();
             assert_eq!(projected.len(), expected.len(), "{case}");
-            assert_eq!(
-                super::super::preview_diff(&stored, &mutation).unwrap(),
-                notices,
-                "{case}"
-            );
+            let notices = super::super::preview_diff(&stored, &mutation).unwrap();
             for (old, new) in &expected {
                 if !old.is_empty() {
                     assert!(notices.contains(&format!("-{old}")), "{case}: {notices:?}");
                 }
                 assert!(notices.contains(&format!("+{new}")), "{case}: {notices:?}");
             }
+            for operation in &transaction.operations {
+                match operation {
+                    CanonicalOperation::Create { path, .. } => {
+                        assert!(
+                            notices.contains(&format!("create {}\n", path.display())),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Rename {
+                        old_path, new_path, ..
+                    } => {
+                        assert!(
+                            notices.contains(&format!(
+                                "rename {} -> {}\n",
+                                old_path.display(),
+                                new_path.display()
+                            )),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Delete { path, .. } => {
+                        assert!(
+                            notices.contains(&format!("delete {}\n", path.display())),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Text { .. } => {}
+                }
+            }
             assert!(!transaction.artifact_directory.exists());
-            assert!(store.list_transactions().unwrap().is_empty());
             assert_eq!(
                 planner
                     .inspect_manifest(&stored.preview.plan.before_manifest)

@@ -74,24 +74,35 @@ impl SupervisedServerProcess {
         let _ = self.child.wait().await;
     }
 
-    #[cfg(windows)]
+    #[cfg(unix)]
     fn terminate_tree_soft(&self) {
-        terminate_tree_soft(self.pid, self.job);
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGTERM);
+        }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    fn terminate_tree_force(&self) {
+        unsafe {
+            libc::kill(-(self.pid as i32), libc::SIGKILL);
+        }
+    }
+
+    #[cfg(windows)]
     fn terminate_tree_soft(&self) {
-        terminate_tree_soft(self.pid, ());
+        self.terminate_job();
     }
 
     #[cfg(windows)]
     fn terminate_tree_force(&self) {
-        terminate_tree_force(self.pid, self.job);
+        self.terminate_job();
     }
 
-    #[cfg(not(windows))]
-    fn terminate_tree_force(&self) {
-        terminate_tree_force(self.pid, ());
+    #[cfg(windows)]
+    fn terminate_job(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1);
+        }
     }
 }
 
@@ -103,40 +114,6 @@ impl Drop for SupervisedServerProcess {
         }
     }
 }
-
-#[cfg(unix)]
-fn terminate_tree_soft(pid: u32, (): ()) {
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGTERM);
-    }
-}
-
-#[cfg(unix)]
-fn terminate_tree_force(pid: u32, (): ()) {
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-}
-
-#[cfg(windows)]
-fn terminate_tree_soft(_pid: u32, job: windows_sys::Win32::Foundation::HANDLE) {
-    unsafe {
-        windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1);
-    }
-}
-
-#[cfg(windows)]
-fn terminate_tree_force(_pid: u32, job: windows_sys::Win32::Foundation::HANDLE) {
-    unsafe {
-        windows_sys::Win32::System::JobObjects::TerminateJobObject(job, 1);
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn terminate_tree_soft(_pid: u32, (): ()) {}
-
-#[cfg(not(any(unix, windows)))]
-fn terminate_tree_force(_pid: u32, (): ()) {}
 
 #[cfg(windows)]
 fn create_kill_on_close_job(pid: u32) -> io::Result<windows_sys::Win32::Foundation::HANDLE> {

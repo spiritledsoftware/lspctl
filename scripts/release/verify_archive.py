@@ -11,10 +11,6 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 
-def sha256(content: bytes) -> str:
-    return f"sha256:{hashlib.sha256(content).hexdigest()}"
-
-
 def entries(path: Path) -> dict[str, bytes]:
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as archive:
@@ -73,7 +69,7 @@ def main() -> None:
             fail(f"manifest file is absent: {path}")
         if not isinstance(size, int) or size < 0 or len(content) != size:
             fail(f"manifest size is wrong: {path}")
-        if digest != sha256(content):
+        if digest != f"sha256:{hashlib.sha256(content).hexdigest()}":
             fail(f"manifest digest is wrong: {path}")
         declared.add(path)
     expected_prefix = f"{prefix}/"

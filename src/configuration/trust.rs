@@ -385,16 +385,10 @@ fn trust_status(invocation: &ParsedInvocation) -> Result<Value, ContractFailure>
             }
         })
         .collect::<Vec<_>>();
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": invocation.command_path(),
-        "result": {
-            "workspaceUri": configuration.workspace_uri,
-            "aggregateDigest": aggregate_digest(&declarations),
-            "records": records
-        }
-    }))
+    Ok(crate::contract::success_envelope(
+        invocation.command_path(),
+        json!({"workspaceUri": configuration.workspace_uri, "aggregateDigest": aggregate_digest(&declarations), "records": records}),
+    ))
 }
 
 fn trust_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
@@ -419,12 +413,10 @@ fn trust_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
         })
         .map(|record| render_record(record, None))
         .collect::<Vec<_>>();
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": invocation.command_path(),
-        "result": records
-    }))
+    Ok(crate::contract::success_envelope(
+        invocation.command_path(),
+        json!(records),
+    ))
 }
 
 fn command_configuration(
@@ -612,12 +604,7 @@ fn trust_change_envelope(
         "ownerSignalFailures": owner_signal_failures
     });
     remove_null_members(&mut result);
-    json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": invocation.command_path(),
-        "result": result
-    })
+    crate::contract::success_envelope(invocation.command_path(), result)
 }
 
 fn upsert_record(state: &mut TrustStateFile, record: StoredTrustRecord) {
@@ -639,7 +626,8 @@ fn update_trust_state(
             "The Trust state directory cannot be created: {error}"
         ))
     })?;
-    restrict_directory(&paths.directory)?;
+    crate::state_permissions::restrict_directory(&paths.directory)
+        .map_err(|error| state_failure(&format!("State directory permissions failed: {error}")))?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -698,7 +686,8 @@ fn write_trust_state(path: &Path, state: &TrustStateFile) -> Result<(), Contract
     file.write_all(&bytes)
         .and_then(|()| file.commit())
         .map_err(|error| state_failure(&format!("Trust state cannot be committed: {error}")))?;
-    restrict_file(path)
+    crate::state_permissions::restrict_file(path)
+        .map_err(|error| state_failure(&format!("State file permissions failed: {error}")))
 }
 
 struct TrustStatePaths {
@@ -735,16 +724,6 @@ fn lock_with_timeout(file: &fs::File, timeout: Duration) -> Result<(), ContractF
             }
         }
     }
-}
-
-fn restrict_directory(path: &Path) -> Result<(), ContractFailure> {
-    crate::state_permissions::restrict_directory(path)
-        .map_err(|error| state_failure(&format!("State directory permissions failed: {error}")))
-}
-
-fn restrict_file(path: &Path) -> Result<(), ContractFailure> {
-    crate::state_permissions::restrict_file(path)
-        .map_err(|error| state_failure(&format!("State file permissions failed: {error}")))
 }
 
 fn now_rfc3339() -> String {
