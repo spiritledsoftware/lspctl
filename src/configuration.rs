@@ -270,6 +270,9 @@ pub(crate) fn load_configuration(
             .map_err(|failure| ensure_configuration_path(failure, &project_path))?;
     }
 
+    let settings = user_settings(user.as_ref())
+        .map_err(|failure| ensure_configuration_path(failure, &user_path))?;
+
     let user_directory = user_path.parent().unwrap().to_path_buf();
     let servers = merge_servers(
         user.as_ref(),
@@ -311,8 +314,6 @@ pub(crate) fn load_configuration(
         ));
     }
 
-    let settings = user_settings(user.as_ref())
-        .map_err(|failure| ensure_configuration_path(failure, &user_path))?;
     Ok(LoadedConfiguration {
         workspace,
         workspace_uri,

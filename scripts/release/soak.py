@@ -57,8 +57,16 @@ def unix_descendants(pid: int) -> list[int]:
     while pending:
         parent = pending.pop()
         if is_linux:
-            path = Path(f"/proc/{parent}/task/{parent}/children")
-            children = [int(value) for value in path.read_text().split()] if path.exists() else []
+            children: list[int] = []
+            try:
+                child_files = list(Path(f"/proc/{parent}/task").glob("*/children"))
+            except OSError:
+                continue
+            for path in child_files:
+                try:
+                    children.extend(int(value) for value in path.read_text().split())
+                except OSError:
+                    continue
         else:
             output = subprocess.run(["pgrep", "-P", str(parent)], capture_output=True, text=True)
             children = [int(value) for value in output.stdout.split()]

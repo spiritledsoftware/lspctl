@@ -1833,6 +1833,7 @@ fn tokenless_progress_notification_does_not_attach_to_active_query() {
 #[test]
 fn graceful_stop_replies_cleanly_when_server_exits_during_active_query() {
     let fixture = Fixture::new();
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
     let workspace = fixture.workspace.to_str().unwrap();
     fixture.command(&[
         "raw",
@@ -1912,10 +1913,22 @@ fn user_configuration_errors_attribute_to_user_config_when_project_config_exists
     )
     .unwrap();
 
-    for invalid_user_config in [
-        "version = 1\ndefault_server = \"missing\"\n",
-        "version = 1\nroutes = [{ server = \"missing\", language_id = \"rust\", extensions = [\".rs\"] }]\n",
-        "version = 1\n[session]\nrequest_timeout = \"bad\"\n",
+    for (invalid_user_config, expected_field, expected_message_fragment) in [
+        (
+            "version = 1\ndefault_server = \"missing\"\n",
+            Some("default_server"),
+            "default_server",
+        ),
+        (
+            "version = 1\nroutes = [{ server = \"missing\", language_id = \"rust\", extensions = [\".rs\"] }]\n",
+            Some("routes.server"),
+            "route",
+        ),
+        (
+            "version = 1\n[session]\nrequest_timeout = \"bad\"\n",
+            None,
+            "session.request_timeout",
+        ),
     ] {
         fs::write(&fixture.user_config, invalid_user_config).unwrap();
         let output = fixture.output(&["trust", "status", "--workspace", workspace]);
@@ -1926,6 +1939,17 @@ fn user_configuration_errors_attribute_to_user_config_when_project_config_exists
             failure["error"]["data"]["path"],
             json!(fixture.user_config),
             "expected user config attribution for: {invalid_user_config}"
+        );
+        if let Some(field) = expected_field {
+            assert_eq!(failure["error"]["data"]["problems"][0]["fieldPath"], field);
+        }
+        assert!(
+            failure["error"]["data"]["problems"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_message_fragment),
+            "unexpected problem for {invalid_user_config}: {}",
+            failure["error"]["data"]["problems"][0]
         );
     }
 }

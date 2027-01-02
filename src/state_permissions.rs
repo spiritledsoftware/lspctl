@@ -1,9 +1,45 @@
 use std::{io, path::Path};
 
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn is_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink() || is_reparse_point(metadata)
+}
+
 fn ensure_not_symlink(path: &Path, kind: &str) -> io::Result<()> {
-    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+    if is_symlink_or_reparse_point(&std::fs::symlink_metadata(path)?) {
         return Err(io::Error::other(format!(
             "refusing to restrict permissions on symlink {kind}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_unix(path: &Path, kind: &str, expected_mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    ensure_not_symlink(path, kind)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(expected_mode))?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse_point(&metadata) {
+        return Err(io::Error::other(format!(
+            "private {kind} mode verification failed: symlink"
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != expected_mode {
+        return Err(io::Error::other(format!(
+            "private {kind} mode verification failed: {mode:o}"
         )));
     }
     Ok(())
@@ -12,57 +48,27 @@ fn ensure_not_symlink(path: &Path, kind: &str) -> io::Result<()> {
 /// Makes a state directory accessible only to the current operating-system user.
 #[cfg(unix)]
 pub(crate) fn restrict_directory(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    ensure_not_symlink(path, "directory")?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Err(io::Error::other(
-            "private directory mode verification failed: symlink",
-        ));
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o700 {
-        return Err(io::Error::other(format!(
-            "private directory mode verification failed: {mode:o}"
-        )));
-    }
-    Ok(())
+    restrict_unix(path, "directory", 0o700)
 }
 
 /// Makes a state file accessible only to the current operating-system user.
 #[cfg(unix)]
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    ensure_not_symlink(path, "file")?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Err(io::Error::other(
-            "private file mode verification failed: symlink",
-        ));
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(io::Error::other(format!(
-            "private file mode verification failed: {mode:o}"
-        )));
-    }
-    Ok(())
+    restrict_unix(path, "file", 0o600)
 }
 
 #[cfg(windows)]
 pub(crate) fn restrict_directory(path: &Path) -> io::Result<()> {
     ensure_not_symlink(path, "directory")?;
-    windows::replace_with_current_user_dacl(path, true)
+    windows::replace_with_current_user_dacl(path, true)?;
+    ensure_not_symlink(path, "directory")
 }
 
 #[cfg(windows)]
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
     ensure_not_symlink(path, "file")?;
-    windows::replace_with_current_user_dacl(path, false)
+    windows::replace_with_current_user_dacl(path, false)?;
+    ensure_not_symlink(path, "file")
 }
 
 #[cfg(not(any(unix, windows)))]

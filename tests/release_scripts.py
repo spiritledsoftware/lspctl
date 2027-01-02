@@ -9,6 +9,7 @@ import io
 import json
 import os
 import platform
+import signal
 import subprocess
 import sys
 import tarfile
@@ -279,6 +280,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             ):
                 result = subprocess.run(command, text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0, f"expected symlink rejection for {command}")
+                self.assertIn("missing or unsafe", result.stderr, f"expected symlink error message for {command}")
 
     def test_verify_archive_rejects_stray_entries_outside_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -349,7 +351,7 @@ class ReleaseArchiveTests(unittest.TestCase):
             finally:
                 if grandchild_pid is not None:
                     try:
-                        os.kill(grandchild_pid, 9)
+                        os.kill(grandchild_pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                 child.kill()

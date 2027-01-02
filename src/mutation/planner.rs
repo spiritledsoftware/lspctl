@@ -189,6 +189,7 @@ struct ResourceState {
     text: Option<Vec<u8>>,
     // Physical source survives virtual renames until text is loaded.
     text_source: Option<PathBuf>,
+    rollback_bytes: u64,
 }
 
 #[derive(Default)]
@@ -1338,7 +1339,7 @@ impl<'a> WorkspaceEditPlanner<'a> {
         if state.manifest.exists {
             workspace.rollback_bytes = workspace
                 .rollback_bytes
-                .saturating_add(resource_rollback_bytes(&state.manifest, index)?);
+                .saturating_add(state.rollback_bytes);
         }
         workspace
             .before
@@ -1566,6 +1567,11 @@ impl<'a> WorkspaceEditPlanner<'a> {
             },
             text,
             text_source: (resource_kind == ResourceKind::File).then(|| path.to_path_buf()),
+            rollback_bytes: if resource_kind == ResourceKind::File {
+                metadata.len()
+            } else {
+                0
+            },
         })
     }
 
@@ -1946,6 +1952,7 @@ fn missing_resource(path: &Path) -> ResourceState {
         manifest: missing_manifest(path),
         text: None,
         text_source: None,
+        rollback_bytes: 0,
     }
 }
 
@@ -2429,27 +2436,6 @@ fn open_file_for_inspection(path: &Path) -> std::io::Result<File> {
 #[cfg(not(windows))]
 fn open_file_for_inspection(path: &Path) -> std::io::Result<File> {
     File::open(path)
-}
-
-fn resource_rollback_bytes(
-    manifest: &ManifestEntry,
-    index: u64,
-) -> Result<u64, WorkspaceEditProblem> {
-    if manifest.resource_kind == ResourceKind::File {
-        fs::metadata(&manifest.path)
-            .map(|metadata| metadata.len())
-            .map_err(|error| {
-                problem(
-                    "filesystem_capability_unavailable",
-                    "A filesystem resource cannot be inspected.",
-                    Some(index),
-                    Some(&manifest.path),
-                    Some(json!({"reason": error.to_string()})),
-                )
-            })
-    } else {
-        Ok(0)
-    }
 }
 
 #[cfg(unix)]
@@ -2992,21 +2978,5 @@ mod tests {
             }))
             .unwrap_err();
         assert_eq!(problems[0].code, "unsupported_resource_kind");
-    }
-
-    #[test]
-    fn resource_rollback_bytes_propagates_metadata_errors() {
-        let workspace = TempDir::new().unwrap();
-        let manifest = ManifestEntry {
-            path: workspace.path().join("missing.rs"),
-            exists: true,
-            resource_kind: ResourceKind::File,
-            identity_digest: None,
-            content_digest: None,
-            metadata_digest: None,
-        };
-        let problem = resource_rollback_bytes(&manifest, 3).unwrap_err();
-        assert_eq!(problem.code, "filesystem_capability_unavailable");
-        assert_eq!(problem.operation_index, Some(3));
     }
 }
