@@ -12,7 +12,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from build_archive import payload_files, sha256, skill_digest
+from build_archive import is_symlink_or_junction, payload_files, sha256, skill_digest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +61,8 @@ def main() -> None:
     parser.add_argument("--skill-dir", type=Path, default=ROOT / "skills/lspctl")
     parser.add_argument("--output-dir", required=True, type=Path)
     arguments = parser.parse_args()
+    if is_symlink_or_junction(arguments.skill_dir) or not arguments.skill_dir.is_dir():
+        raise SystemExit(f"skill directory is missing or unsafe: {arguments.skill_dir}")
     files = payload_files(arguments.skill_dir.resolve())
     contents = manifest(files, arguments.version, skill_digest(files), catalog_digest(arguments.schema_json))
     prefix = f"lspctl-agent-skill-v{arguments.version}"

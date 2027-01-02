@@ -423,14 +423,17 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                             lsp.process.terminate_process_tree(Duration::ZERO).await;
                             retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
                             let result = stop_result(&bootstrap.owner_generation, true);
+                            let mut deliveries = Vec::with_capacity(2);
                             if let Some(graceful) = pending_stop.take() {
                                 let _ = graceful.response.send(OwnerResponse::success(
                                     &bootstrap.owner_generation,
                                     result.clone(),
                                 ));
+                                deliveries.push(graceful.delivered);
                             }
                             let _ = pending.response.send(OwnerResponse::success(&bootstrap.owner_generation, result));
-                            let _ = tokio_time::timeout(Duration::from_secs(1), pending.delivered).await;
+                            deliveries.push(pending.delivered);
+                            wait_for_owner_response_flushes(deliveries).await;
                             should_stop = true;
                         } else if pending_stop.is_none() {
                             pending_stop = Some(PendingOwnerStop {
@@ -653,6 +656,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                 ))
             });
             lsp.process.terminate_process_tree(Duration::ZERO).await;
+            retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
             fail_active_queries(
                 &bootstrap.owner_generation,
                 &mut active_queries,
@@ -675,12 +679,14 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                 let _ = pending
                     .response
                     .send(OwnerResponse::failure(&bootstrap.owner_generation, failure));
+                wait_for_owner_response_flush(pending.delivered).await;
             }
             should_stop = true;
         }
     }
 
     listener_task.abort();
+    retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
     fail_active_queries(
         &bootstrap.owner_generation,
         &mut active_queries,
@@ -693,7 +699,19 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         request_cancelled("owner_stopped"),
     )
     .await;
-    retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
+    fail_queued_requests(
+        &bootstrap.owner_generation,
+        &mut controls_rx,
+        request_cancelled("owner_stopped"),
+    )
+    .await;
+    if let Some(pending) = pending_stop.take() {
+        let result = stop_result(&bootstrap.owner_generation, false);
+        let _ = pending
+            .response
+            .send(OwnerResponse::success(&bootstrap.owner_generation, result));
+        wait_for_owner_response_flush(pending.delivered).await;
+    }
     Ok(())
 }
 
@@ -702,6 +720,11 @@ fn retire_owner_endpoint(endpoint_path: &Path, owner_lock: &mut Option<fs::File>
         let _ = fs::remove_file(endpoint_path);
         drop(lock);
     }
+}
+
+fn is_valid_progress_token(token: &Value) -> bool {
+    matches!(token, Value::String(_))
+        || matches!(token, Value::Number(number) if number.is_i64() || number.is_u64())
 }
 
 fn resume_reader_pump(reader_resume: oneshot::Sender<()>) -> Result<(), String> {
@@ -1043,7 +1066,10 @@ impl LspRuntime {
         if let Some(params) = params {
             request["params"] = params;
         }
-        let partial_token = request.pointer("/params/partialResultToken").cloned();
+        let partial_token = request
+            .pointer("/params/partialResultToken")
+            .filter(|token| is_valid_progress_token(token))
+            .cloned();
         let mut trace = trace_protocol.then(|| self.startup_trace.take().unwrap_or_default());
         if let Err(error) = self
             .write_lsp_message_traced(&request, trace.as_mut(), deadline)
@@ -1180,9 +1206,11 @@ impl LspRuntime {
             let method = message["method"].as_str().unwrap_or_default();
             let token = message.pointer("/params/token");
             let mut matched_partial = false;
-            if method == "$/progress" {
+            if method == "$/progress"
+                && let Some(token) = token.filter(|token| is_valid_progress_token(token))
+            {
                 for (id, query) in active.iter_mut() {
-                    if token != query.partial_token.as_ref() {
+                    if query.partial_token.as_ref() != Some(token) {
                         continue;
                     }
                     matched_partial = true;

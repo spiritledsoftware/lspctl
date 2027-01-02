@@ -101,9 +101,13 @@ def main() -> None:
     parser.add_argument("--target", required=True)
     parser.add_argument("--output", type=Path)
     arguments = parser.parse_args()
+    if (
+        arguments.binary.is_symlink()
+        or getattr(arguments.binary, "is_junction", lambda: False)()
+        or not arguments.binary.is_file()
+    ):
+        raise SystemExit(f"release binary is missing or unsafe: {arguments.binary}")
     binary = arguments.binary.resolve()
-    if not binary.is_file() or binary.is_symlink():
-        raise SystemExit(f"release binary is missing or unsafe: {binary}")
 
     if "linux" in arguments.target:
         report = linux_floor(checked_output(["readelf", "--version-info", str(binary)]))

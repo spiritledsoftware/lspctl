@@ -24,13 +24,17 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def is_symlink_or_junction(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def payload_files(skill_dir: Path) -> list[tuple[str, Path]]:
-    if not skill_dir.is_dir() or skill_dir.is_symlink():
+    if not skill_dir.is_dir() or is_symlink_or_junction(skill_dir):
         raise SystemExit(f"skill directory is missing or unsafe: {skill_dir}")
     files = []
     for path in skill_dir.rglob("*"):
-        if path.is_symlink() or not path.is_file():
-            if path.is_dir() and not path.is_symlink():
+        if is_symlink_or_junction(path) or not path.is_file():
+            if path.is_dir() and not is_symlink_or_junction(path):
                 continue
             raise SystemExit(f"skill payload contains a non-regular file: {path}")
         relative = path.relative_to(skill_dir).as_posix()
@@ -150,9 +154,11 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--format", choices=("auto", "tar.gz", "zip"), default="auto")
     arguments = parser.parse_args()
+    if is_symlink_or_junction(arguments.binary) or not arguments.binary.is_file():
+        raise SystemExit(f"binary is missing or unsafe: {arguments.binary}")
+    if is_symlink_or_junction(arguments.skill_dir) or not arguments.skill_dir.is_dir():
+        raise SystemExit(f"skill directory is missing or unsafe: {arguments.skill_dir}")
     binary = arguments.binary.resolve()
-    if not binary.is_file() or binary.is_symlink():
-        raise SystemExit(f"binary is missing or unsafe: {binary}")
     kind = "zip" if arguments.format == "zip" or (arguments.format == "auto" and "windows" in arguments.target) else "tar.gz"
     entries, skill = archive_entries(binary, arguments.skill_dir.resolve())
     manifest = archive_manifest(entries, arguments.version, arguments.target, arguments.commit, arguments.rust_version, skill)

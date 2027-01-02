@@ -76,7 +76,14 @@ def main() -> None:
         if digest != sha256(content):
             fail(f"manifest digest is wrong: {path}")
         declared.add(path)
-    actual = {name.removeprefix(f"{prefix}/") for name in contents if name != manifest_path}
+    expected_prefix = f"{prefix}/"
+    actual = set()
+    for name in contents:
+        if name == manifest_path:
+            continue
+        if not name.startswith(expected_prefix):
+            fail(f"archive contains an entry outside {prefix}/: {name}")
+        actual.add(name.removeprefix(expected_prefix))
     if actual != declared:
         fail("archive payload does not exactly match its manifest")
     required = {"README.md", "LICENSE-MIT", "LICENSE-APACHE", "lspctl.exe" if "windows" in arguments.target else "lspctl"}

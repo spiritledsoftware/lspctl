@@ -189,6 +189,7 @@ struct ResourceState {
     text: Option<Vec<u8>>,
     // Physical source survives virtual renames until text is loaded.
     text_source: Option<PathBuf>,
+    rollback_bytes: u64,
 }
 
 #[derive(Default)]
@@ -1338,7 +1339,7 @@ impl<'a> WorkspaceEditPlanner<'a> {
         if state.manifest.exists {
             workspace.rollback_bytes = workspace
                 .rollback_bytes
-                .saturating_add(resource_rollback_bytes(path, &state.manifest));
+                .saturating_add(state.rollback_bytes);
         }
         workspace
             .before
@@ -1465,14 +1466,14 @@ impl<'a> WorkspaceEditPlanner<'a> {
                 ));
             };
             children.insert(name, kind);
-            if children.len() as u64 >= self.mutation_limits.max_entries {
+            if children.len() as u64 > self.mutation_limits.max_entries {
                 return Err(problem(
                     "resource_limit_exceeded",
                     "A directory has too many entries.",
                     Some(index),
                     Some(path),
                     Some(json!({
-                        "resource": "entries", "limit": self.mutation_limits.max_entries, "observed": children.len() + 1,
+                        "resource": "entries", "limit": self.mutation_limits.max_entries, "observed": children.len(),
                     })),
                 ));
             }
@@ -1546,7 +1547,7 @@ impl<'a> WorkspaceEditPlanner<'a> {
         } else {
             None
         };
-        let text = if load_text {
+        let text = if load_text && resource_kind == ResourceKind::File {
             Some(read_text_file(
                 path,
                 self.preview_limits.max_document_text_bytes,
@@ -1566,6 +1567,11 @@ impl<'a> WorkspaceEditPlanner<'a> {
             },
             text,
             text_source: (resource_kind == ResourceKind::File).then(|| path.to_path_buf()),
+            rollback_bytes: if resource_kind == ResourceKind::File {
+                metadata.len()
+            } else {
+                0
+            },
         })
     }
 
@@ -1946,6 +1952,7 @@ fn missing_resource(path: &Path) -> ResourceState {
         manifest: missing_manifest(path),
         text: None,
         text_source: None,
+        rollback_bytes: 0,
     }
 }
 
@@ -2429,16 +2436,6 @@ fn open_file_for_inspection(path: &Path) -> std::io::Result<File> {
 #[cfg(not(windows))]
 fn open_file_for_inspection(path: &Path) -> std::io::Result<File> {
     File::open(path)
-}
-
-fn resource_rollback_bytes(_path: &Path, manifest: &ManifestEntry) -> u64 {
-    if manifest.resource_kind == ResourceKind::File {
-        fs::metadata(&manifest.path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(u64::MAX)
-    } else {
-        0
-    }
 }
 
 #[cfg(unix)]
@@ -2926,5 +2923,60 @@ mod tests {
             .plan_workspace_edit(&json!({"changes": {traversal_uri: []}}))
             .unwrap_err();
         assert_eq!(traversal[0].code, "path_traversal");
+    }
+
+    #[test]
+    fn directory_children_allows_exact_limit_and_reports_observed_overflow() {
+        let workspace = TempDir::new().unwrap();
+        let dir = workspace.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.txt"), b"a").unwrap();
+        fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let (previews, mut mutation) = settings();
+        mutation.max_entries = 2;
+        let planner = WorkspaceEditPlanner::open(
+            workspace.path(),
+            PositionEncoding::Utf8,
+            &previews,
+            &mutation,
+        )
+        .unwrap();
+        let children = planner.directory_children(&dir, 0).unwrap();
+        assert_eq!(children.len(), 2);
+
+        fs::write(dir.join("c.txt"), b"c").unwrap();
+        let problem = planner.directory_children(&dir, 0).unwrap_err();
+        assert_eq!(problem.code, "resource_limit_exceeded");
+        assert_eq!(
+            problem.data.as_ref().unwrap(),
+            &json!({"resource": "entries", "limit": 2, "observed": 3})
+        );
+    }
+
+    #[test]
+    fn text_edit_targeting_directory_reports_unsupported_resource_kind() {
+        let workspace = TempDir::new().unwrap();
+        let dir = workspace.path().join("folder");
+        fs::create_dir(&dir).unwrap();
+        let (previews, mutation) = settings();
+        let planner = WorkspaceEditPlanner::open(
+            workspace.path(),
+            PositionEncoding::Utf8,
+            &previews,
+            &mutation,
+        )
+        .unwrap();
+        let problems = planner
+            .plan_workspace_edit(&json!({
+                "changes": {
+                    Url::from_file_path(&dir).unwrap().to_string(): [{
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                        "newText": "x"
+                    }]
+                }
+            }))
+            .unwrap_err();
+        assert_eq!(problems[0].code, "unsupported_resource_kind");
     }
 }
