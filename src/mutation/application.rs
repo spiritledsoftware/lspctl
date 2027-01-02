@@ -3859,6 +3859,35 @@ mod tests {
                 }
                 assert!(notices.contains(&format!("+{new}")), "{case}: {notices:?}");
             }
+            for operation in &transaction.operations {
+                match operation {
+                    CanonicalOperation::Create { path, .. } => {
+                        assert!(
+                            notices.contains(&format!("create {}\n", path.display())),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Rename {
+                        old_path, new_path, ..
+                    } => {
+                        assert!(
+                            notices.contains(&format!(
+                                "rename {} -> {}\n",
+                                old_path.display(),
+                                new_path.display()
+                            )),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Delete { path, .. } => {
+                        assert!(
+                            notices.contains(&format!("delete {}\n", path.display())),
+                            "{case}: {notices:?}"
+                        );
+                    }
+                    CanonicalOperation::Text { .. } => {}
+                }
+            }
             assert!(!transaction.artifact_directory.exists());
             assert_eq!(
                 planner

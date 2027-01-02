@@ -30,7 +30,7 @@ use crate::{
         resolved_user_state_directory, select_configured_server, select_named_server,
         select_server,
     },
-    contract::ContractFailure,
+    contract::{ContractFailure, success_envelope},
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
         PreviewProposal, QueryContext, QueryExecutionFailure, SessionDispatcher, compose, execute,
@@ -1196,11 +1196,7 @@ fn duration_millis(value: &str) -> u64 {
     parse_duration(value).as_millis() as u64
 }
 
-pub(crate) fn success_envelope(command: &[String], result: Value) -> Value {
-    json!({"schemaVersion": 1, "ok": true, "command": command, "result": result})
-}
-
-fn contract_failure_from_owner(error: Value) -> ContractFailure {
+pub(crate) fn contract_failure_from_owner(error: Value) -> ContractFailure {
     let code = error
         .get("code")
         .and_then(Value::as_str)

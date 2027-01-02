@@ -385,7 +385,7 @@ fn trust_status(invocation: &ParsedInvocation) -> Result<Value, ContractFailure>
             }
         })
         .collect::<Vec<_>>();
-    Ok(crate::session::success_envelope(
+    Ok(crate::contract::success_envelope(
         invocation.command_path(),
         json!({"workspaceUri": configuration.workspace_uri, "aggregateDigest": aggregate_digest(&declarations), "records": records}),
     ))
@@ -413,7 +413,7 @@ fn trust_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
         })
         .map(|record| render_record(record, None))
         .collect::<Vec<_>>();
-    Ok(crate::session::success_envelope(
+    Ok(crate::contract::success_envelope(
         invocation.command_path(),
         json!(records),
     ))
@@ -604,7 +604,7 @@ fn trust_change_envelope(
         "ownerSignalFailures": owner_signal_failures
     });
     remove_null_members(&mut result);
-    crate::session::success_envelope(invocation.command_path(), result)
+    crate::contract::success_envelope(invocation.command_path(), result)
 }
 
 fn upsert_record(state: &mut TrustStateFile, record: StoredTrustRecord) {

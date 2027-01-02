@@ -1194,18 +1194,13 @@ fn unique_route_server(
 }
 
 fn longest_matching_extension<'a>(
-    routes: impl Iterator<Item = &'a RouteConfig> + Clone,
+    routes: impl Iterator<Item = &'a RouteConfig>,
     file: &str,
 ) -> Option<usize> {
     routes
-        .flat_map(|route| {
-            route
-                .extensions
-                .iter()
-                .map(move |extension| (route, extension))
-        })
-        .filter(|(_, extension)| file.ends_with(&extension.to_ascii_lowercase()))
-        .map(|(_, extension)| extension.len())
+        .flat_map(|route| &route.extensions)
+        .filter(|extension| file.ends_with(&extension.to_ascii_lowercase()))
+        .map(|extension| extension.len())
         .max()
 }
 

@@ -37,6 +37,11 @@ pub(crate) fn failure_envelope(command: Vec<String>, failure: &ContractFailure) 
     })
 }
 
+/// Wraps one successful result in the stable machine envelope.
+pub(crate) fn success_envelope(command: &[String], result: Value) -> Value {
+    json!({"schemaVersion": 1, "ok": true, "command": command, "result": result})
+}
+
 /// Returns the checked v1 command and machine-contract catalog.
 pub(crate) fn contract_catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();

@@ -210,37 +210,36 @@ where
         source: json!({"kind": "workspace_apply_edit", "label": label}),
         edit,
         command: None,
+        authorization_digest: authorization_digest(session_identity, None),
+        document_version_preconditions: None,
+        stale_message: "The Workspace changed while the callback was being planned.",
     };
-    let Some((store, stored)) = prepare_preview(
-        workspace_path,
-        position_encoding,
-        previews,
-        mutation,
-        draft,
-        authorization_digest(session_identity, None),
-        None,
-        "The Workspace changed while the callback was being planned.",
-    )?
-    else {
-        return Ok((
-            json!({
-                "schemaVersion": 1,
-                "ok": true,
-                "command": ["apply"],
-                "outcome": "applied",
-                "result": {
-                    "state": "terminal",
-                    "outcome": "applied",
-                    "filesystemState": "unchanged",
-                    "sessionSynchronized": true,
-                    "cleanupPending": false,
-                    "manifest": []
-                }
-            }),
-            PreauthorizedUsage::default(),
-        ));
-    };
-    let usage = preauthorized_usage(&stored.preview.plan);
+    let (store, stored, usage) =
+        match prepare_preview(workspace_path, position_encoding, previews, mutation, draft)? {
+            PreparedPreview::Empty(planned) => {
+                return Ok((
+                    json!({
+                        "schemaVersion": 1,
+                        "ok": true,
+                        "command": ["apply"],
+                        "outcome": "applied",
+                        "result": {
+                            "state": "terminal",
+                            "outcome": "applied",
+                            "filesystemState": "unchanged",
+                            "sessionSynchronized": true,
+                            "cleanupPending": false,
+                            "manifest": []
+                        }
+                    }),
+                    preauthorized_usage(&planned.plan),
+                ));
+            }
+            PreparedPreview::Stored(store, stored) => {
+                let usage = preauthorized_usage(&stored.preview.plan);
+                (store, *stored, usage)
+            }
+        };
     let mut synchronize = |_: &state::ReceiptRecord, operations: &[Value]| post_commit(operations);
     let mut context = ApplicationContext {
         store: &store,
@@ -317,22 +316,17 @@ pub(crate) fn create_callback_preview(
         source: json!({"kind": "workspace_apply_edit", "label": label}),
         edit,
         command: None,
+        authorization_digest: authorization_digest(session_identity, declaration_digest),
+        document_version_preconditions: None,
+        stale_message: "The Workspace changed while the callback was being planned.",
     };
-    let Some((_, stored)) = prepare_preview(
-        workspace_path,
-        position_encoding,
-        previews,
-        mutation,
-        draft,
-        authorization_digest(session_identity, declaration_digest),
-        None,
-        "The Workspace changed while the callback was being planned.",
-    )?
+    let PreparedPreview::Stored(_, stored) =
+        prepare_preview(workspace_path, position_encoding, previews, mutation, draft)?
     else {
         return Ok(Value::Null);
     };
     presented_preview_value(
-        stored,
+        *stored,
         previews,
         mutation,
         "The callback Preview cannot be serialized.",
@@ -356,26 +350,25 @@ fn persist_preview(
         source,
         edit,
         command,
+        authorization_digest: authorization_digest(
+            &authorized.session_identity,
+            authorized.declaration_digest.as_deref(),
+        ),
+        document_version_preconditions: Some(document_version_preconditions),
+        stale_message: "The Workspace changed while the Preview was being planned.",
     };
-    let digest = authorization_digest(
-        &authorized.session_identity,
-        authorized.declaration_digest.as_deref(),
-    );
-    let Some((_, stored)) = prepare_preview(
+    let PreparedPreview::Stored(_, stored) = prepare_preview(
         &configuration.workspace,
         position_encoding,
         &configuration.previews,
         &configuration.mutation,
         draft,
-        digest,
-        Some(document_version_preconditions),
-        "The Workspace changed while the Preview was being planned.",
     )?
     else {
         return Ok(Value::Null);
     };
     presented_preview_value(
-        stored,
+        *stored,
         &configuration.previews,
         &configuration.mutation,
         "The Preview result cannot be serialized.",
@@ -390,22 +383,26 @@ struct PreviewDraft<'a> {
     source: Value,
     edit: Value,
     command: Option<Value>,
+    authorization_digest: String,
+    document_version_preconditions: Option<&'a BTreeMap<String, DocumentVersionPrecondition>>,
+    stale_message: &'a str,
 }
 
-#[allow(clippy::too_many_arguments)]
+enum PreparedPreview {
+    Empty(PlannedWorkspaceEdit),
+    Stored(MutationStateStore, Box<StoredPreview>),
+}
+
 fn prepare_preview(
     workspace_path: &std::path::Path,
     position_encoding: PositionEncoding,
     previews: &PreviewSettings,
     mutation: &MutationSettings,
     draft: PreviewDraft<'_>,
-    authorization_digest: String,
-    document_version_preconditions: Option<&BTreeMap<String, DocumentVersionPrecondition>>,
-    stale_message: &str,
-) -> Result<Option<(MutationStateStore, StoredPreview)>, ContractFailure> {
+) -> Result<PreparedPreview, ContractFailure> {
     let planner = WorkspaceEditPlanner::open(workspace_path, position_encoding, previews, mutation)
         .map_err(|problem| unsupported_filesystem(draft.workspace_uri, &[problem]))?;
-    let planned = match document_version_preconditions {
+    let planned = match draft.document_version_preconditions {
         Some(preconditions) => {
             planner.plan_workspace_edit_with_document_preconditions(&draft.edit, preconditions)
         }
@@ -413,7 +410,7 @@ fn prepare_preview(
     }
     .map_err(|problems| invalid_workspace_edit(&draft.edit, problems))?;
     if planned.plan.operations.is_empty() {
-        return Ok(None);
+        return Ok(PreparedPreview::Empty(planned));
     }
     let current = planner
         .inspect_manifest(&planned.plan.before_manifest)
@@ -424,7 +421,7 @@ fn prepare_preview(
             exit_code: 6,
             category: "mutation",
             code: "proposal_stale",
-            message: stale_message.to_owned(),
+            message: draft.stale_message.to_owned(),
             stage: "validate_mutation",
             delivery: "not_applicable",
             retry: "after_change",
@@ -450,11 +447,11 @@ fn prepare_preview(
     let stored = store.create_preview(
         record,
         workspace_path.to_path_buf(),
-        authorization_digest,
+        draft.authorization_digest,
         recovery_manifest_digest,
         previews,
     )?;
-    Ok(Some((store, stored)))
+    Ok(PreparedPreview::Stored(store, Box::new(stored)))
 }
 
 fn presented_preview_value(

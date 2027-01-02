@@ -1432,6 +1432,7 @@ impl LspRuntime {
                 if let Some(value) = failed_change.filter(|value| !value.is_null()) {
                     ledger["failedChange"] = value.clone();
                 }
+                compact_json_object(&mut ledger);
                 query.apply_edit_ledger.push(ledger);
             }
             json!({"jsonrpc": "2.0", "id": callback_id.clone(), "result": {"applied": false, "failureReason": failure_reason}})
