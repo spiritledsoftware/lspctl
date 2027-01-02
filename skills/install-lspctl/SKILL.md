@@ -74,7 +74,7 @@ Ask the user which scope they want if they have not already specified one:
 - **User configuration** (path reported by `lspctl schema config user` in `.result.resolvedPath`): reusable across every repository on this machine and requires no per-repo **Trust grant**.
 - **Project configuration** (`.lspctl.toml` in the canonical **Workspace** root): shared in git with teammates and agents. Project-controlled launch fields require an explicit, declaration-bound **Trust grant** before execution.
 
-Read any existing configuration file before editing, and preserve unrelated servers and routes. Both files are strict versioned TOML (`version = 1`) with no shell, environment-variable, or `~` expansion. Each route entry takes `{ server, language_id, extensions }`, and `[servers.<name>]` takes `executable` plus optional `args`, `cwd`, `environment`, `initialization_options`, `settings`, and `request_timeout`.
+Read any existing configuration file before editing, and preserve unrelated servers and routes. Both files are strict versioned TOML (`version = 1`) with no shell, environment-variable, or `~` expansion. Each route entry takes `{ server, language_id, extensions }`. In user configuration, `[servers.<name>]` takes `executable` plus optional `args`, `cwd`, `environment`, `initialization_options`, `settings`, `request_timeout`, and `published_diagnostics_wait`. In project `.lspctl.toml`, `[servers.<name>]` takes only `executable`, `args`, `cwd`, `environment`, `initialization_options`, and `settings`; `request_timeout` and `published_diagnostics_wait` are rejected as unknown fields.
 
 Example configuration for a Rust + TypeScript project:
 
@@ -102,9 +102,9 @@ Validate the written configuration without starting a server:
 lspctl trust status --workspace . --server <name>
 ```
 
-If project **Trust** is required (`trustState` is `untrusted` or `changed`, or `capabilities` returns `error.code == "project_trust_required"`):
+If project **Trust** is required (`trust status` returns `result.records[].state` equal to `untrusted` or `changed`, or `capabilities` returns `error.code == "project_trust_required"` with `digest`, or `error.code == "project_trust_changed"` with `currentDigest` and `changedFields`):
 
-1. Show the user the exact Workspace URI, server name, declaration digest, and `requiredCommand`.
+1. Show the user the exact Workspace URI, server name, declaration digest (`currentDigest`, or `digest` when untrusted), and `requiredCommand`.
 2. Run `lspctl trust grant --workspace . --server <name> --digest <digest>` only after explicit user approval. Never broaden to `trust grant --all`.
 
 **Done when:** `lspctl trust status --workspace . --server <name>` succeeds for every configured server and Trust is authorized where required.

@@ -1,6 +1,6 @@
-# README Agent rename demo
+# Pi Agent rename demo
 
-This is the evidence record for the README's animated preview and [downloadable MP4](../assets/demo/lspctl-agent-rename.mp4?raw=1). It compares baseline Pi with Pi using the released `lspctl` CLI and bundled skill on one semantic rename. It is a demonstration, not a benchmark or a general productivity claim.
+This is the evidence record for the retained side-by-side Pi rename recording and [downloadable MP4](../assets/demo/lspctl-agent-rename.mp4?raw=1), previously used in the README before it switched to `assets/demo/lspctl-demo.*`. It compares baseline Pi with Pi using the released `lspctl` CLI and bundled skill on one semantic rename. It is a demonstration, not a benchmark or a general productivity claim.
 
 ## Comparison contract
 
@@ -104,7 +104,7 @@ Each Agent's final normalized diff was compared byte-for-byte with that referenc
 | Total tool calls | 20 | 8 |
 | Raw wall time | 69 s | 54 s |
 
-The treatment used a semantic rename Query to produce a five-edit Preview, inspected that Preview before the Application, and retained the successful Receipt ID and filesystem state. These observations support only the narrow claim shown in the README: semantic navigation plus an inspectable Preview can reduce blind source inspection and guard the resulting Application on this task.
+The treatment used a semantic rename Query to produce a five-edit Preview, inspected that Preview before the Application, and retained the successful Receipt ID and filesystem state. These observations support only this narrow claim: semantic navigation plus an inspectable Preview can reduce blind source inspection and guard the resulting Application on this task.
 
 ## Pilot and restart history
 

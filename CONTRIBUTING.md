@@ -15,7 +15,7 @@ For anything larger than a small fix, open an issue first or comment on an exist
 You need:
 
 - Rust 1.89 or newer ([rustup](https://rustup.rs)) with `rustfmt` and `clippy`
-- Python 3 (for contract schema, stored-state fixture, and release-script checks)
+- Python 3.11 or newer (for contract schema, stored-state fixture, and release-script checks)
 - Linux, macOS, or Windows
 
 Run the local checks:

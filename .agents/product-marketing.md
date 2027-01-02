@@ -14,7 +14,7 @@
 ## Target Audience
 **Target companies:** Individual developers, AI-native engineers, and small-to-mid engineering teams working in typed codebases (Rust, TypeScript, Python, Go, C/C++) using terminal coding agents or scripted workflows.
 **Decision-makers:** Individual developers, staff/principal engineers, and agent-harness builders adopting tools bottom-up.
-**Primary use case:** Giving terminal coding agents (Pi, Claude Code, Codex, OpenCode, Gemini CLI, custom harnesses) compiler-accurate navigation (`definition`, `references`, `hover`, `symbols`, diagnostics) and safe multi-file refactors (`rename`, `format`, `code-actions`) over plain shell calls without MCP lock-in or an embedded IDE.
+**Primary use case:** Giving terminal coding agents (Pi, Claude Code, Codex, OpenCode, Gemini CLI, custom harnesses) compiler-accurate navigation (`definition`, `references`, `hover`, `document-symbols`, `workspace-symbols`, diagnostics) and safe multi-file refactors (`rename`, `format`, `resolve-code-action`) over plain shell calls without MCP lock-in or an embedded IDE.
 **Jobs to be done:**
 - Refactor and rename symbols across a real codebase accurately without burning turns on blind `grep` loops or editing unrelated text matches.
 - Give any shell-capable coding agent semantic code intelligence once, without configuring per-harness MCP servers or editor plugins.
@@ -53,7 +53,7 @@
 **Key differentiators:**
 - **CLI + bundled skill, zero MCP lock-in:** Works with any agent that has a shell tool and any shell script. `lspctl skill install` gives agents the exact workflow.
 - **Warm per-session background Owners:** Automatically runs one background Owner per `(Workspace, server, config)` over authenticated loopback TCP and exits when idle (no global daemon or OS service to install, and failures stay isolated).
-- **Guarded Mutation pipeline (Preview -> Inspect -> Apply -> Receipt -> Recovery):** `rename`, `format`, and `code-actions` never edit files directly. They persist an immutable Preview with contextual unified diffs. `apply` rechecks Workspace, server, authorization, and filesystem preconditions with no force-apply shortcut, confines writes via `cap-std`, journals the plan, and records a durable Receipt.
+- **Guarded Mutation pipeline (Preview -> Inspect -> Apply -> Receipt -> Recovery):** `rename`, `format`, and `resolve-code-action` never edit files directly. They persist an immutable Preview with contextual unified diffs. `apply` rechecks Workspace, server, authorization, and filesystem preconditions with no force-apply shortcut, confines writes via `cap-std`, journals the plan, and records a durable Receipt.
 - **Declaration-bound project Trust:** Committed `.lspctl.toml` launch fields cannot execute without a user-local Trust grant bound to canonical Workspace, server name, declaration digest, and resolved executable path.
 - **Self-describing JSON-only contract:** Every command, including `help`, `schema`, and errors, emits one versioned JSON object with explicit retry and delivery semantics (`error.code`, `error.retry`, `error.delivery`).
 - **Long-tail escape hatch & tracing:** `lspctl raw` covers any unwrapped LSP or server extension method, and `--trace-protocol` puts exact JSON-RPC traces inside the JSON envelope.
@@ -69,7 +69,7 @@
 | "Why a CLI instead of an MCP server?" | Every coding agent already runs shell commands and parses JSON. A CLI works the same way across Pi, Claude Code, Codex, OpenCode, and shell scripts without configuring MCP per client or paying tool-schema context overhead on every turn. |
 | "Does `lspctl` install language servers for me?" | No. `lspctl` launches stdio language servers you already have installed (`rust-analyzer`, `typescript-language-server`, `basedpyright`, etc.) using a short TOML route in your user config. |
 | "Do LLMs mess up zero-based line/column inputs?" | Named queries take zero-based line and Unicode-scalar column positions, and the bundled skill guides agents on pointing at the identifier and reading structured errors. Coordinate precision is a real tradeoff versus fuzzy-name wrappers, in exchange for exact, unambiguous LSP semantics. |
-| "Isn't letting an agent run LSP renames risky?" | Queries never touch disk. `rename`, `format`, and `code-actions` return an immutable Preview with a contextual unified diff. `apply` revalidates filesystem preconditions and refuses stale previews with no force-apply path. |
+| "Isn't letting an agent run LSP renames risky?" | Read-only queries never edit Workspace files (only `execute-command --apply-edits` preauthorizes server-initiated edits). `rename`, `format`, and `resolve-code-action` return an immutable Preview with a contextual unified diff. `apply` revalidates filesystem preconditions and refuses stale previews with no force-apply path. |
 
 **Anti-persona:** Developers who only code inside a GUI IDE (Cursor, VS Code, Zed) and never run terminal agents or shell scripts, or teams looking for a zero-config language-server package manager/installer today.
 
@@ -135,7 +135,7 @@ Grounded in Ian's public/technical voice (`ian-voice` skill) and existing `lspct
   - Total tool calls: 20 (baseline) vs. 8 (`lspctl`)
   - Raw wall time: 69s (baseline) vs. 54s (`lspctl`)
   - Diff accuracy: both matched ground truth byte-for-byte and passed `cargo test -p tokio --features full,test-util --lib sync::mpsc`. Treatment inspected a 5-edit Preview and recorded a durable Receipt.
-- Release & platform coverage (`v0.1.2`): Linux (`x86_64`/`aarch64` glibc), macOS (`x86_64`/Apple Silicon), Windows (`x86_64` MSVC), tested against `rust-analyzer`, `typescript-language-server`, and `basedpyright`, with SHA-256 checksums and GitHub build-provenance attestations.
+- Release & platform coverage (`v0.1.6`): Linux (`x86_64`/`aarch64` glibc), macOS (`x86_64`/Apple Silicon), Windows (`x86_64` MSVC), tested against `rust-analyzer`, `typescript-language-server`, and `basedpyright`, with SHA-256 checksums and GitHub build-provenance attestations.
 **Customers:** *(Add notable users, teams, or harnesses adopting `lspctl` post-launch)*
 **Testimonials:**
 > *(None captured yet. Collect verbatim quotes from HN/Reddit/X/GitHub after launch)*
@@ -149,9 +149,9 @@ Grounded in Ian's public/technical voice (`ian-voice` skill) and existing `lspct
 | Harness-agnostic & scriptable | JSON-only CLI + `lspctl skill install` + offline `lspctl schema --full` + `lspctl raw` |
 
 ## Goals
-**Business goal:** Drive initial open-source adoption of `lspctl` `v0.1.2` among terminal coding-agent users (Pi, Claude Code, Codex, OpenCode), gather real-world feedback across language servers and agent harnesses, and build momentum ahead of future releases (such as built-in server defaults).
+**Business goal:** Drive open-source adoption of `lspctl` `v0.1.6` among terminal coding-agent users (Pi, Claude Code, Codex, OpenCode), gather real-world feedback across language servers and agent harnesses, and build momentum ahead of future releases (such as built-in server defaults).
 **Conversion action:** Install `lspctl` (`brew install spiritledsoftware/tap/lspctl`, installer script, or `cargo install lspctl --locked`), run `lspctl skill install`, and test a semantic query or rename on a real repo.
-**Current metrics:** Launching `v0.1.2` as the first public push (record baseline GitHub stars, crates.io downloads, and Homebrew installs right before Wave 1).
+**Current metrics:** `v0.1.6` is the current public release (record GitHub stars, crates.io downloads, and Homebrew installs).
 
 ## Learnings
 *Decisions and tested lessons. Newest first. Keep it to about 20 active entries.*
