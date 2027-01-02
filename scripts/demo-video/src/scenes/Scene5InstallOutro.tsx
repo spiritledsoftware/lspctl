@@ -34,8 +34,7 @@ const PILLAR_CARDS = [
     eyebrow: "BUILT FOR REPO SAFETY",
     accent: COLORS.slate,
     headline: "Declaration-bound Trust · Zero MCP lock-in",
-    detail:
-      "Committed .lspctl.toml configs require explicit per-workspace approval.",
+    detail: "Committed .lspctl.toml configs require explicit per-workspace approval.",
   },
 ] as const;
 
@@ -179,7 +178,6 @@ export const Scene5InstallOutro: React.FC = () => {
                 fontSize={20}
                 lineHeight={1.6}
                 borderColor={COLORS.emeraldBorder}
-                color={COLORS.darkInk}
                 lines={SKILL_OUTPUT_JSON_LINES}
               />
             </div>

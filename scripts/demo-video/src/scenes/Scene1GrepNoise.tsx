@@ -302,7 +302,8 @@ export const Scene1GrepNoise: React.FC = () => {
               <span style={{ color: COLORS.syntaxKey }}>
                 tokio::sync::mpsc::chan::Tx::send
               </span>{" "}
-              to <span style={{ color: COLORS.emeraldBright }}>send_value</span>{" "}
+              to{" "}
+              <span style={{ color: COLORS.emeraldBright }}>send_value</span>{" "}
               across semantic references.
             </span>
           </div>
@@ -334,16 +335,11 @@ export const Scene1GrepNoise: React.FC = () => {
                   extrapolateRight: "clamp",
                 },
               );
-              const rowY = interpolate(
-                frame,
-                [rowStart, rowStart + 8],
-                [10, 0],
-                {
-                  extrapolateLeft: "clamp",
-                  extrapolateRight: "clamp",
-                  easing: SWISS_EASE,
-                },
-              );
+              const rowY = interpolate(frame, [rowStart, rowStart + 8], [10, 0], {
+                extrapolateLeft: "clamp",
+                extrapolateRight: "clamp",
+                easing: SWISS_EASE,
+              });
 
               return (
                 <div

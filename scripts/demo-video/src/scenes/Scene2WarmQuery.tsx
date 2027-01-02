@@ -270,9 +270,7 @@ export const Scene2WarmQuery: React.FC = () => {
                         <span style={{ color: COLORS.darkSecondary }}>, </span>
                         <span style={{ color: COLORS.syntaxKey }}>line</span>
                         <span style={{ color: COLORS.darkSecondary }}>: </span>
-                        <span
-                          style={{ color: COLORS.darkInk, fontWeight: 700 }}
-                        >
+                        <span style={{ color: COLORS.darkInk, fontWeight: 700 }}>
                           {loc.line}
                         </span>
                         <span style={{ color: COLORS.darkSecondary }}>, </span>

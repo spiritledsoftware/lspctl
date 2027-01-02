@@ -309,7 +309,13 @@ export const AnimatedEntrance: React.FC<{
   offsetY?: number;
   children: React.ReactNode;
   style?: React.CSSProperties;
-}> = ({ startFrame, durationFrames = 14, offsetY = 20, children, style }) => {
+}> = ({
+  startFrame,
+  durationFrames = 14,
+  offsetY = 20,
+  children,
+  style,
+}) => {
   const frame = useCurrentFrame();
   const progress = interpolate(
     frame,

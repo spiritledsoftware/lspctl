@@ -24,7 +24,7 @@ const TOKEN_COLORS: Record<TokenKind, string> = {
   key: COLORS.syntaxKey,
   string: COLORS.syntaxString,
   number: COLORS.syntaxNumber,
-  bool: COLORS.emeraldBright,
+  bool: COLORS.syntaxBool,
   punct: COLORS.darkSecondary,
 };
 
@@ -85,7 +85,6 @@ export const JsonBlock: React.FC<{
   fontSize: number;
   lineHeight: number;
   borderColor?: string;
-  color?: string;
   lines?: readonly JsonLine[];
   children?: React.ReactNode;
 }> = ({
@@ -95,7 +94,6 @@ export const JsonBlock: React.FC<{
   fontSize,
   lineHeight,
   borderColor = COLORS.darkBorder,
-  color,
   lines,
   children,
 }) => (
@@ -110,7 +108,6 @@ export const JsonBlock: React.FC<{
       fontFamily: FONTS.mono,
       fontSize,
       lineHeight,
-      ...(color ? { color } : null),
     }}
   >
     {lines ? <JsonLines lines={lines} /> : null}
