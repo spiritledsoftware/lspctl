@@ -9,6 +9,7 @@ use std::{
 
 use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
+use line_index::{LineIndex, WideEncoding, WideLineCol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -725,10 +726,23 @@ impl<'a> WorkspaceEditPlanner<'a> {
             ));
             return;
         };
-        let mut edits = Vec::new();
+        if raw_edits.is_empty() {
+            return;
+        }
+        let Some(line_index) = DocumentLineIndex::new(text) else {
+            problems.push(problem(
+                "resource_limit_exceeded",
+                "The text Document exceeds the maximum indexable size.",
+                Some(index),
+                Some(&path),
+                None,
+            ));
+            return;
+        };
+        let mut edits = Vec::with_capacity(raw_edits.len());
         for (ordinal, edit) in raw_edits.iter().enumerate() {
             match parse_text_edit(
-                text,
+                &line_index,
                 edit,
                 annotations,
                 self.position_encoding,
@@ -1614,7 +1628,7 @@ struct ParsedTextEdit {
 }
 
 fn parse_text_edit(
-    text: &str,
+    line_index: &DocumentLineIndex<'_>,
     edit: &Value,
     annotations: &Map<String, Value>,
     encoding: PositionEncoding,
@@ -1710,24 +1724,28 @@ fn parse_text_edit(
             None,
         )
     })?;
-    let start_byte = position_to_offset(text, start, encoding).ok_or_else(|| {
-        problem(
-            "invalid_range",
-            "A text edit start position is outside the UTF-8 Document.",
-            Some(index),
-            Some(path),
-            None,
-        )
-    })?;
-    let end_byte = position_to_offset(text, end, encoding).ok_or_else(|| {
-        problem(
-            "invalid_range",
-            "A text edit end position is outside the UTF-8 Document.",
-            Some(index),
-            Some(path),
-            None,
-        )
-    })?;
+    let start_byte = line_index
+        .position_to_offset(start, encoding)
+        .ok_or_else(|| {
+            problem(
+                "invalid_range",
+                "A text edit start position is outside the UTF-8 Document.",
+                Some(index),
+                Some(path),
+                None,
+            )
+        })?;
+    let end_byte = line_index
+        .position_to_offset(end, encoding)
+        .ok_or_else(|| {
+            problem(
+                "invalid_range",
+                "A text edit end position is outside the UTF-8 Document.",
+                Some(index),
+                Some(path),
+                None,
+            )
+        })?;
     if end_byte < start_byte {
         return Err(problem(
             "invalid_range",
@@ -1754,50 +1772,51 @@ fn parse_position(value: Option<&Value>) -> Option<ProtocolPosition> {
     })
 }
 
-fn position_to_offset(
-    text: &str,
-    position: ProtocolPosition,
-    encoding: PositionEncoding,
-) -> Option<usize> {
-    let mut offset = 0;
-    for (line_number, segment) in text.split_inclusive('\n').enumerate() {
-        if line_number == position.line as usize {
-            let without_newline = segment.strip_suffix('\n').unwrap_or(segment);
-            let line = without_newline
-                .strip_suffix('\r')
-                .unwrap_or(without_newline);
-            return offset_in_line(line, position.character, encoding)
-                .map(|line_offset| offset + line_offset);
-        }
-        offset += segment.len();
-    }
-    ((text.is_empty() && position.line == 0 && position.character == 0)
-        || (text.ends_with('\n')
-            && position.line == text.split_terminator('\n').count() as u32
-            && position.character == 0))
-        .then_some(text.len())
+struct DocumentLineIndex<'a> {
+    text: &'a str,
+    index: LineIndex,
 }
 
-fn offset_in_line(line: &str, character: u32, encoding: PositionEncoding) -> Option<usize> {
-    let wanted = character as usize;
-    match encoding {
-        PositionEncoding::Utf8 => line
-            .is_char_boundary(wanted)
-            .then_some(wanted)
-            .filter(|offset| *offset <= line.len()),
-        PositionEncoding::Utf16 => {
-            let mut units = 0;
-            for (offset, scalar) in line.char_indices() {
-                if units == wanted {
-                    return Some(offset);
-                }
-                units += scalar.len_utf16();
-                if units > wanted {
-                    return None;
-                }
-            }
-            (units == wanted).then_some(line.len())
+impl<'a> DocumentLineIndex<'a> {
+    fn new(text: &'a str) -> Option<Self> {
+        // `line_index::LineIndex::new` asserts `text.len() < u32::MAX as usize`.
+        if text.len() >= u32::MAX as usize {
+            return None;
         }
+        Some(Self {
+            text,
+            index: LineIndex::new(text),
+        })
+    }
+
+    fn position_to_offset(
+        &self,
+        position: ProtocolPosition,
+        encoding: PositionEncoding,
+    ) -> Option<usize> {
+        let range = self.index.line(position.line)?;
+        let line_start = usize::from(range.start());
+        let line_end = usize::from(range.end());
+        let segment = &self.text[line_start..line_end];
+        let without_newline = segment.strip_suffix('\n').unwrap_or(segment);
+        let line = without_newline
+            .strip_suffix('\r')
+            .unwrap_or(without_newline);
+        let byte_in_line = match encoding {
+            PositionEncoding::Utf8 => position.character as usize,
+            PositionEncoding::Utf16 => {
+                let utf8 = self.index.to_utf8(
+                    WideEncoding::Utf16,
+                    WideLineCol {
+                        line: position.line,
+                        col: position.character,
+                    },
+                )?;
+                utf8.col as usize
+            }
+        };
+        (byte_in_line <= line.len() && line.is_char_boundary(byte_in_line))
+            .then_some(line_start + byte_in_line)
     }
 }
 
@@ -2926,5 +2945,193 @@ mod tests {
             }))
             .unwrap_err();
         assert_eq!(problems[0].code, "unsupported_resource_kind");
+    }
+
+    #[test]
+    fn document_line_index_enforces_surrogate_crlf_and_eof_boundaries() {
+        // Empty document: only (0, 0) is valid.
+        let empty = DocumentLineIndex::new("").unwrap();
+        assert_eq!(
+            empty.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 0
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            empty.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 1
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+        assert_eq!(
+            empty.position_to_offset(
+                ProtocolPosition {
+                    line: 1,
+                    character: 0
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+
+        // Mixed ASCII, 2-byte, 3-byte, 4-byte (UTF-16 surrogate pair), CRLF, and trailing LF.
+        let doc = "aé€😀🦀b\r\nend\n";
+        let idx = DocumentLineIndex::new(doc).unwrap();
+
+        // UTF-16: 'a'(1) + 'é'(1) + '€'(1) + '😀'(2) + '🦀'(2) + 'b'(1) = 8 units; line bytes = 15.
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 3
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(6) // start of '😀'
+        );
+        // Mid-surrogate pair inside '😀' and '🦀' must fail closed (never split UTF-8).
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 4
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 5
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(10) // start of '🦀'
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 6
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 8
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(15) // end of line before "\r\n"
+        );
+        // Must reject landing on '\r' or '\n' or overflowing u32::MAX.
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 9
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: u32::MAX
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: u32::MAX,
+                    character: 0
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
+
+        // UTF-8: mid-codepoint and '\r' must fail closed.
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 7
+                },
+                PositionEncoding::Utf8
+            ),
+            None
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 15
+                },
+                PositionEncoding::Utf8
+            ),
+            Some(15)
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 0,
+                    character: 16
+                },
+                PositionEncoding::Utf8
+            ),
+            None
+        );
+
+        // Line after CRLF and empty trailing line after final LF.
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 1,
+                    character: 0
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(17)
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 2,
+                    character: 0
+                },
+                PositionEncoding::Utf16
+            ),
+            Some(doc.len())
+        );
+        assert_eq!(
+            idx.position_to_offset(
+                ProtocolPosition {
+                    line: 2,
+                    character: 1
+                },
+                PositionEncoding::Utf16
+            ),
+            None
+        );
     }
 }
