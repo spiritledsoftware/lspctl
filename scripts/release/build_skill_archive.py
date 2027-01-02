@@ -7,12 +7,10 @@ import argparse
 import hashlib
 import json
 import os
-import stat
-import time
 import zipfile
 from pathlib import Path
 
-from build_archive import is_symlink_or_junction, payload_files, sha256, skill_digest
+from build_archive import is_symlink_or_junction, payload_files, sha256, skill_digest, write_zip
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,14 +42,12 @@ def manifest(files: list[tuple[str, Path]], version: str, skill: str, schema: st
 
 def write(path: Path, files: list[tuple[str, Path]], contents: bytes, prefix: str) -> None:
     epoch = max(315532800, int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for relative, source in files:
-            info = zipfile.ZipInfo(f"{prefix}/skills/lspctl/{relative}", time.gmtime(epoch)[:6])
-            info.external_attr = (stat.S_IFREG | 0o644) << 16
-            archive.writestr(info, source.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        info = zipfile.ZipInfo(f"{prefix}/manifest.json", time.gmtime(epoch)[:6])
-        info.external_attr = (stat.S_IFREG | 0o644) << 16
-        archive.writestr(info, contents, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    entries = [
+        (f"skills/lspctl/{relative}", source.read_bytes(), 0o644)
+        for relative, source in files
+    ]
+    entries.append(("manifest.json", contents, 0o644))
+    write_zip(path, entries, prefix, epoch)
 
 
 def main() -> None:

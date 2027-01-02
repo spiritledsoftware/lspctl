@@ -23,7 +23,7 @@ use crate::{
         authorize_server, load_configuration, select_named_server,
     },
     contract::ContractFailure,
-    query::PreviewProposal,
+    query::{PreviewProposal, page, page_records, read_json_text},
     workspace::PositionEncoding,
 };
 
@@ -151,15 +151,7 @@ pub(crate) fn create_query_preview(
 ) -> Result<Value, ContractFailure> {
     let document_version_preconditions =
         synchronized_document_version_preconditions(&proposal.context);
-    let source = json!({
-        "kind": "lsp_request",
-        "command": proposal.command.name(),
-        "method": proposal.method,
-        "context": proposal.context,
-        "resolvedAction": proposal.resolved_action,
-        "trace": proposal.trace,
-        "applyEditLedger": proposal.apply_edit_ledger,
-    });
+    let source = json!({"kind": "lsp_request", "command": proposal.command.name(), "method": proposal.method, "context": proposal.context, "resolvedAction": proposal.resolved_action, "trace": proposal.trace, "applyEditLedger": proposal.apply_edit_ledger});
     persist_preview(
         configuration,
         authorized,
@@ -210,13 +202,26 @@ pub(crate) fn apply_preauthorized_workspace_edit<F>(
 where
     F: FnMut(&[Value]) -> bool,
 {
-    let planner = WorkspaceEditPlanner::open(workspace_path, position_encoding, previews, mutation)
-        .map_err(|problem| unsupported_filesystem(workspace_uri, &[problem]))?;
-    let planned = planner
-        .plan_workspace_edit(&edit)
-        .map_err(|problems| invalid_workspace_edit(&edit, problems))?;
-    let usage = preauthorized_usage(&planned);
-    if planned.plan.operations.is_empty() {
+    let draft = PreviewDraft {
+        workspace_uri,
+        server: Some(server.to_owned()),
+        session_identity,
+        position_encoding: position_encoding.name(),
+        source: json!({"kind": "workspace_apply_edit", "label": label}),
+        edit,
+        command: None,
+    };
+    let Some((store, stored)) = prepare_preview(
+        workspace_path,
+        position_encoding,
+        previews,
+        mutation,
+        draft,
+        authorization_digest(session_identity, None),
+        None,
+        "The Workspace changed while the callback was being planned.",
+    )?
+    else {
         return Ok((
             json!({
                 "schemaVersion": 1,
@@ -232,52 +237,10 @@ where
                     "manifest": []
                 }
             }),
-            usage,
+            PreauthorizedUsage::default(),
         ));
-    }
-    let current = planner
-        .inspect_manifest(&planned.plan.before_manifest)
-        .map_err(|problems| unsupported_filesystem(workspace_uri, &problems))?;
-    let stale_reasons = preview_manifest_mismatches(&planned.plan, &current);
-    if !stale_reasons.is_empty() {
-        return Err(ContractFailure {
-            exit_code: 6,
-            category: "mutation",
-            code: "proposal_stale",
-            message: "The Workspace changed while the callback was being planned.".to_owned(),
-            stage: "validate_mutation",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "proposal": edit,
-                "reasons": stale_reasons,
-                "preconditions": planned.plan.before_manifest
-            }),
-        });
-    }
-    let store = MutationStateStore::open()?;
-    let preview_id = store.new_preview_id()?;
-    let recovery_manifest_digest = current_recovery_manifest(&store, workspace_uri)?;
-    let record = create_preview_record(
-        PreviewRecordContext {
-            preview_id: &preview_id,
-            workspace_uri,
-            server: Some(server.to_owned()),
-            session_identity,
-            position_encoding: position_encoding.name(),
-            source: json!({"kind": "workspace_apply_edit", "label": label}),
-            edit,
-            command: None,
-        },
-        planned,
-    );
-    store.create_preview(
-        record,
-        workspace_path.to_path_buf(),
-        authorization_digest(session_identity, None),
-        recovery_manifest_digest,
-        previews,
-    )?;
+    };
+    let usage = preauthorized_usage(&stored.preview.plan);
     let mut synchronize = |_: &state::ReceiptRecord, operations: &[Value]| post_commit(operations);
     let mut context = ApplicationContext {
         store: &store,
@@ -289,20 +252,18 @@ where
         preauthorized: true,
         caller_deadline: None,
     };
-    apply_preview(&mut context, &preview_id).map(|application| (application, usage))
+    apply_preview(&mut context, &stored.preview.preview_id).map(|application| (application, usage))
 }
 
-fn preauthorized_usage(planned: &PlannedWorkspaceEdit) -> PreauthorizedUsage {
-    let entries = planned
-        .plan
+fn preauthorized_usage(plan: &planner::CanonicalPlan) -> PreauthorizedUsage {
+    let entries = plan
         .before_manifest
         .iter()
-        .chain(planned.plan.intended_manifest.iter())
+        .chain(&plan.intended_manifest)
         .map(|entry| &entry.path)
         .collect::<std::collections::BTreeSet<_>>()
         .len() as u64;
-    let rollback_bytes = planned
-        .plan
+    let rollback_bytes = plan
         .before_manifest
         .iter()
         .filter(|entry| entry.exists)
@@ -314,8 +275,7 @@ fn preauthorized_usage(planned: &PlannedWorkspaceEdit) -> PreauthorizedUsage {
                 .unwrap_or(0)
         })
         .sum();
-    let staged_text_bytes = planned
-        .plan
+    let staged_text_bytes = plan
         .operations
         .iter()
         .filter_map(|operation| match operation {
@@ -349,68 +309,34 @@ pub(crate) fn create_callback_preview(
     previews: &PreviewSettings,
     mutation: &MutationSettings,
 ) -> Result<Value, ContractFailure> {
-    let planner = WorkspaceEditPlanner::open(workspace_path, position_encoding, previews, mutation)
-        .map_err(|problem| unsupported_filesystem(workspace_uri, &[problem]))?;
-    let planned = planner
-        .plan_workspace_edit(&edit)
-        .map_err(|problems| invalid_workspace_edit(&edit, problems))?;
-    if planned.plan.operations.is_empty() {
-        return Ok(Value::Null);
-    }
-    let current = planner
-        .inspect_manifest(&planned.plan.before_manifest)
-        .map_err(|problems| unsupported_filesystem(workspace_uri, &problems))?;
-    let stale_reasons = preview_manifest_mismatches(&planned.plan, &current);
-    if !stale_reasons.is_empty() {
-        return Err(ContractFailure {
-            exit_code: 6,
-            category: "mutation",
-            code: "proposal_stale",
-            message: "The Workspace changed while the callback was being planned.".to_owned(),
-            stage: "validate_mutation",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "proposal": edit,
-                "reasons": stale_reasons,
-                "preconditions": planned.plan.before_manifest
-            }),
-        });
-    }
-    let store = MutationStateStore::open()?;
-    let preview_id = store.new_preview_id()?;
-    let recovery_manifest_digest = current_recovery_manifest(&store, workspace_uri)?;
-    let record = create_preview_record(
-        PreviewRecordContext {
-            preview_id: &preview_id,
-            workspace_uri,
-            server: Some(server.to_owned()),
-            session_identity,
-            position_encoding: position_encoding.name(),
-            source: json!({"kind": "workspace_apply_edit", "label": label}),
-            edit,
-            command: None,
-        },
-        planned,
-    );
-    let mut stored = store.create_preview(
-        record,
-        workspace_path.to_path_buf(),
-        authorization_digest(session_identity, declaration_digest),
-        recovery_manifest_digest,
+    let draft = PreviewDraft {
+        workspace_uri,
+        server: Some(server.to_owned()),
+        session_identity,
+        position_encoding: position_encoding.name(),
+        source: json!({"kind": "workspace_apply_edit", "label": label}),
+        edit,
+        command: None,
+    };
+    let Some((_, stored)) = prepare_preview(
+        workspace_path,
+        position_encoding,
         previews,
-    )?;
-    refresh_preview_presentation(&mut stored, previews, mutation);
-    serde_json::to_value(stored.preview).map_err(|error| ContractFailure {
-        exit_code: 70,
-        category: "internal",
-        code: "internal_error",
-        message: "The callback Preview cannot be serialized.".to_owned(),
-        stage: "create_preview",
-        delivery: "sent",
-        retry: "after_change",
-        data: json!({"reason": error.to_string()}),
-    })
+        mutation,
+        draft,
+        authorization_digest(session_identity, declaration_digest),
+        None,
+        "The Workspace changed while the callback was being planned.",
+    )?
+    else {
+        return Ok(Value::Null);
+    };
+    presented_preview_value(
+        stored,
+        previews,
+        mutation,
+        "The callback Preview cannot be serialized.",
+    )
 }
 
 fn persist_preview(
@@ -422,77 +348,127 @@ fn persist_preview(
     command: Option<Value>,
     document_version_preconditions: &BTreeMap<String, DocumentVersionPrecondition>,
 ) -> Result<Value, ContractFailure> {
-    let planner = WorkspaceEditPlanner::open(
+    let draft = PreviewDraft {
+        workspace_uri: &configuration.workspace_uri,
+        server: Some(authorized.server.name.clone()),
+        session_identity: &authorized.session_identity,
+        position_encoding: position_encoding.name(),
+        source,
+        edit,
+        command,
+    };
+    let digest = authorization_digest(
+        &authorized.session_identity,
+        authorized.declaration_digest.as_deref(),
+    );
+    let Some((_, stored)) = prepare_preview(
         &configuration.workspace,
         position_encoding,
         &configuration.previews,
         &configuration.mutation,
-    )
-    .map_err(|problem| unsupported_filesystem(&configuration.workspace_uri, &[problem]))?;
-    let planned = planner
-        .plan_workspace_edit_with_document_preconditions(&edit, document_version_preconditions)
-        .map_err(|problems| invalid_workspace_edit(&edit, problems))?;
-    if planned.plan.operations.is_empty() {
+        draft,
+        digest,
+        Some(document_version_preconditions),
+        "The Workspace changed while the Preview was being planned.",
+    )?
+    else {
         return Ok(Value::Null);
+    };
+    presented_preview_value(
+        stored,
+        &configuration.previews,
+        &configuration.mutation,
+        "The Preview result cannot be serialized.",
+    )
+}
+
+struct PreviewDraft<'a> {
+    workspace_uri: &'a str,
+    server: Option<String>,
+    session_identity: &'a str,
+    position_encoding: &'a str,
+    source: Value,
+    edit: Value,
+    command: Option<Value>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_preview(
+    workspace_path: &std::path::Path,
+    position_encoding: PositionEncoding,
+    previews: &PreviewSettings,
+    mutation: &MutationSettings,
+    draft: PreviewDraft<'_>,
+    authorization_digest: String,
+    document_version_preconditions: Option<&BTreeMap<String, DocumentVersionPrecondition>>,
+    stale_message: &str,
+) -> Result<Option<(MutationStateStore, StoredPreview)>, ContractFailure> {
+    let planner = WorkspaceEditPlanner::open(workspace_path, position_encoding, previews, mutation)
+        .map_err(|problem| unsupported_filesystem(draft.workspace_uri, &[problem]))?;
+    let planned = match document_version_preconditions {
+        Some(preconditions) => {
+            planner.plan_workspace_edit_with_document_preconditions(&draft.edit, preconditions)
+        }
+        None => planner.plan_workspace_edit(&draft.edit),
+    }
+    .map_err(|problems| invalid_workspace_edit(&draft.edit, problems))?;
+    if planned.plan.operations.is_empty() {
+        return Ok(None);
     }
     let current = planner
         .inspect_manifest(&planned.plan.before_manifest)
-        .map_err(|problems| unsupported_filesystem(&configuration.workspace_uri, &problems))?;
+        .map_err(|problems| unsupported_filesystem(draft.workspace_uri, &problems))?;
     let stale_reasons = preview_manifest_mismatches(&planned.plan, &current);
     if !stale_reasons.is_empty() {
         return Err(ContractFailure {
             exit_code: 6,
             category: "mutation",
             code: "proposal_stale",
-            message: "The Workspace changed while the Preview was being planned.".to_owned(),
+            message: stale_message.to_owned(),
             stage: "validate_mutation",
             delivery: "not_applicable",
             retry: "after_change",
-            data: json!({
-                "proposal": edit,
-                "reasons": stale_reasons,
-                "preconditions": planned.plan.before_manifest
-            }),
+            data: json!({"proposal": &draft.edit, "reasons": stale_reasons, "preconditions": planned.plan.before_manifest}),
         });
     }
-
     let store = MutationStateStore::open()?;
     let preview_id = store.new_preview_id()?;
-    let authorization_digest = authorization_digest(
-        &authorized.session_identity,
-        authorized.declaration_digest.as_deref(),
-    );
-    let recovery_manifest_digest = current_recovery_manifest(&store, &configuration.workspace_uri)?;
+    let recovery_manifest_digest = current_recovery_manifest(&store, draft.workspace_uri)?;
     let record = create_preview_record(
         PreviewRecordContext {
             preview_id: &preview_id,
-            workspace_uri: &configuration.workspace_uri,
-            server: Some(authorized.server.name.clone()),
-            session_identity: &authorized.session_identity,
-            position_encoding: position_encoding.name(),
-            source,
-            edit,
-            command,
+            workspace_uri: draft.workspace_uri,
+            server: draft.server,
+            session_identity: draft.session_identity,
+            position_encoding: draft.position_encoding,
+            source: draft.source,
+            edit: draft.edit,
+            command: draft.command,
         },
         planned,
     );
-    let mut stored = store.create_preview(
+    let stored = store.create_preview(
         record,
-        configuration.workspace.clone(),
+        workspace_path.to_path_buf(),
         authorization_digest,
         recovery_manifest_digest,
-        &configuration.previews,
+        previews,
     )?;
-    refresh_preview_presentation(
-        &mut stored,
-        &configuration.previews,
-        &configuration.mutation,
-    );
-    serde_json::to_value(stored.preview).map_err(|error| ContractFailure {
+    Ok(Some((store, stored)))
+}
+
+fn presented_preview_value(
+    mut stored: StoredPreview,
+    previews: &PreviewSettings,
+    mutation: &MutationSettings,
+    message: &str,
+) -> Result<Value, ContractFailure> {
+    refresh_preview_presentation(&mut stored, previews, mutation);
+    serde_json::to_value(&stored.preview).map_err(|error| ContractFailure {
         exit_code: 70,
         category: "internal",
         code: "internal_error",
-        message: "The Preview result cannot be serialized.".to_owned(),
+        message: message.to_owned(),
         stage: "create_preview",
         delivery: "sent",
         retry: "after_change",
@@ -504,21 +480,18 @@ fn preview_show(invocation: &ParsedInvocation) -> Result<Value, ContractFailure>
     let id = invocation.positional_string(0).unwrap();
     let store = MutationStateStore::open()?;
     let mut stored = store.read_preview(&id)?;
-    let (previews, mutation) = inspection_settings();
+    let (previews, _, mutation) = default_mutation_settings();
     refresh_preview_presentation(&mut stored, &previews, &mutation);
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": ["preview", "show"],
-        "result": stored.preview
-    }))
+    Ok(
+        json!({"schemaVersion": 1, "ok": true, "command": ["preview", "show"], "result": stored.preview}),
+    )
 }
 
 fn preview_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
     let store = MutationStateStore::open()?;
     let workspace = workspace_filter(invocation.option_path("--workspace"))?;
     let server = invocation.option_string("--server");
-    let (previews, mutation) = inspection_settings();
+    let (previews, _, mutation) = default_mutation_settings();
     let mut entries = Vec::new();
     for mut stored in store.list_previews()? {
         if workspace
@@ -533,25 +506,19 @@ fn preview_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure>
         refresh_preview_presentation(&mut stored, &previews, &mutation);
         entries.push(preview_list_entry(&stored));
     }
-    let (entries, page) = paginate(entries, invocation);
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": ["preview", "list"],
-        "result": entries,
-        "page": page
-    }))
+    let page = page(invocation)?;
+    let (entries, page) = page_records(entries, page);
+    Ok(
+        json!({"schemaVersion": 1, "ok": true, "command": ["preview", "list"], "result": entries, "page": page}),
+    )
 }
 
 fn preview_discard(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
     let id = invocation.positional_string(0).unwrap();
     MutationStateStore::open()?.discard_preview(&id)?;
-    Ok(json!({
-        "schemaVersion": 1,
-        "ok": true,
-        "command": ["preview", "discard"],
-        "result": {"previewId": id, "discarded": true}
-    }))
+    Ok(
+        json!({"schemaVersion": 1, "ok": true, "command": ["preview", "discard"], "result": {"previewId": id, "discarded": true}}),
+    )
 }
 
 fn apply(invocation: &ParsedInvocation) -> Result<Value, ContractFailure> {
@@ -763,7 +730,8 @@ fn receipt_list(invocation: &ParsedInvocation) -> Result<Value, ContractFailure>
         })
         .map(|stored| receipt_list_entry(&stored.receipt))
         .collect::<Vec<_>>();
-    let (receipts, page) = paginate(receipts, invocation);
+    let page = page(invocation)?;
+    let (receipts, page) = page_records(receipts, page);
     Ok(json!({
         "schemaVersion": 1,
         "ok": true,
@@ -849,11 +817,8 @@ fn read_json_option(
     file_option: &str,
     source: &str,
 ) -> Result<Value, ContractFailure> {
-    let (text, path) = if let Some(text) = invocation.option_string(inline_option) {
-        (text, None)
-    } else {
-        let path = invocation.option_path(file_option).unwrap();
-        let text = fs::read_to_string(&path).map_err(|error| ContractFailure {
+    let (text, path) = read_json_text(invocation, inline_option, file_option, false)
+        .map_err(|(path, error)| ContractFailure {
             exit_code: 2,
             category: "input",
             code: "input_read_failed",
@@ -862,9 +827,8 @@ fn read_json_option(
             delivery: "not_applicable",
             retry: "after_change",
             data: json!({"source": source, "path": path, "osCode": error.raw_os_error()}),
-        })?;
-        (text, Some(path))
-    };
+        })?
+        .expect("callers check that a JSON input option is present");
     serde_json::from_str(&text).map_err(|error| {
         let mut data = json!({"source": source, "line": error.line(), "column": error.column()});
         if let Some(path) = path {
@@ -959,10 +923,7 @@ fn reauthorize_preview(
 fn authorization_digest(session_identity: &str, declaration_digest: Option<&str>) -> String {
     digest_canonical_value(
         "lspctl-mutation-authorization-v1",
-        &json!({
-            "sessionIdentity": session_identity,
-            "declarationDigest": declaration_digest
-        }),
+        &json!({"sessionIdentity": session_identity, "declarationDigest": declaration_digest}),
     )
 }
 
@@ -1111,31 +1072,6 @@ fn receipt_list_entry(receipt: &ReceiptRecord) -> Value {
     Value::Object(entry)
 }
 
-fn paginate<T>(mut records: Vec<T>, invocation: &ParsedInvocation) -> (Vec<T>, Value) {
-    let offset = invocation
-        .option_string("--offset")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let limit = invocation
-        .option_string("--limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(100);
-    let total = records.len();
-    let returned = records
-        .drain(offset.min(total)..(offset.saturating_add(limit)).min(total))
-        .collect::<Vec<_>>();
-    let next = offset.saturating_add(returned.len());
-    let complete = next >= total;
-    let page = json!({
-        "offset": offset,
-        "limit": limit,
-        "returned": returned.len(),
-        "complete": complete,
-        "nextOffset": if complete { None } else { Some(next) }
-    });
-    (returned, page)
-}
-
 fn workspace_filter(path: Option<PathBuf>) -> Result<Option<String>, ContractFailure> {
     let Some(path) = path else { return Ok(None) };
     let path = dunce::canonicalize(&path).map_err(|error| user_path_failure(&error.to_string()))?;
@@ -1186,10 +1122,7 @@ fn unsupported_filesystem(
         stage: "validate_mutation",
         delivery: "not_applicable",
         retry: "after_change",
-        data: json!({
-            "workspaceUri": workspace_uri,
-            "missingCapabilities": problems.iter().map(|problem| &problem.code).collect::<Vec<_>>()
-        }),
+        data: json!({"workspaceUri": workspace_uri, "missingCapabilities": problems.iter().map(|problem| &problem.code).collect::<Vec<_>>()}),
     }
 }
 
@@ -1199,11 +1132,6 @@ fn parse_position_encoding(value: &str) -> PositionEncoding {
     } else {
         PositionEncoding::Utf16
     }
-}
-
-fn inspection_settings() -> (PreviewSettings, MutationSettings) {
-    let (previews, _, mutation) = default_mutation_settings();
-    (previews, mutation)
 }
 
 fn default_mutation_settings() -> (PreviewSettings, ReceiptSettings, MutationSettings) {

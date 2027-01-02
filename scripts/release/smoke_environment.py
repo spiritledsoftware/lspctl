@@ -6,6 +6,12 @@ import os
 from pathlib import Path
 
 
+def native(path: Path) -> Path:
+    if os.name == "nt" and path.suffix.lower() != ".exe":
+        return path.with_suffix(".exe")
+    return path
+
+
 def isolated_user_environment(root: Path) -> dict[str, str]:
     values = os.environ.copy()
     home = root / "home"

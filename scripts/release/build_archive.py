@@ -103,17 +103,21 @@ def tar_info(name: str, data: bytes, mode: int, epoch: int) -> tarfile.TarInfo:
     return info
 
 
+def write_zip(path: Path, contents: list[tuple[str, bytes, int]], prefix: str, epoch: int) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        timestamp = time.gmtime(epoch)[:6]
+        for relative, data, mode in contents:
+            info = zipfile.ZipInfo(f"{prefix}/{relative}", timestamp)
+            info.external_attr = (stat.S_IFREG | mode) << 16
+            archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
 def write_archive(path: Path, entries: list[tuple[str, Path]], manifest: bytes, prefix: str, kind: str) -> None:
     epoch = max(315532800, int(os.environ.get("SOURCE_DATE_EPOCH", "0")))
     contents = [(relative, source.read_bytes(), 0o755 if relative.startswith("lspctl") else 0o644) for relative, source in entries]
     contents.append(("manifest.json", manifest, 0o644))
     if kind == "zip":
-        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            timestamp = time.gmtime(epoch)[:6]
-            for relative, data, mode in contents:
-                info = zipfile.ZipInfo(f"{prefix}/{relative}", timestamp)
-                info.external_attr = (stat.S_IFREG | mode) << 16
-                archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        write_zip(path, contents, prefix, epoch)
         return
     with path.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=epoch) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as archive:

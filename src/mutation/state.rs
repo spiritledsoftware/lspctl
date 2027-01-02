@@ -296,16 +296,10 @@ impl MutationStateStore {
     ) -> Result<StoredPreview, ContractFailure> {
         let mut preview = self.read_preview(preview_id)?;
         if preview.preview.reserved {
-            return Err(ContractFailure {
-                exit_code: 6,
-                category: "mutation",
-                code: "application_busy",
-                message: "The Preview is already reserved by an Application.".to_owned(),
-                stage: "reserve",
-                delivery: "not_applicable",
-                retry: "safe",
-                data: json!({"previewId": preview_id}),
-            });
+            return Err(application_busy(
+                preview_id,
+                "The Preview is already reserved by an Application.",
+            ));
         }
         preview.preview.reserved = true;
         if let Err(failure) = write(&preview) {
@@ -332,7 +326,10 @@ impl MutationStateStore {
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(application_busy(preview_id));
+                    return Err(application_busy(
+                        preview_id,
+                        "A reserved Preview is owned by an active or recoverable Application.",
+                    ));
                 }
                 Err(std::fs::TryLockError::Error(error)) => {
                     return Err(state_failure(
@@ -351,7 +348,10 @@ impl MutationStateStore {
                     Err(_) => true,
                 })
             {
-                return Err(application_busy(preview_id));
+                return Err(application_busy(
+                    preview_id,
+                    "A reserved Preview is owned by an active or recoverable Application.",
+                ));
             }
         }
         fs::remove_file(self.preview_path(preview_id)).map_err(|error| {
@@ -400,7 +400,7 @@ impl MutationStateStore {
         receipt: ReceiptRecord,
         limits: &ReceiptSettings,
     ) -> Result<StoredReceipt, ContractFailure> {
-        self.prune_expired_records()?;
+        self.ensure_receipt_capacity(limits)?;
         let now = OffsetDateTime::now_utc();
         let stored = StoredReceipt {
             format_version: MUTATION_STATE_VERSION,
@@ -408,16 +408,6 @@ impl MutationStateStore {
             expires_unix_seconds: (now + Duration::hours(RECEIPT_RETENTION_HOURS)).unix_timestamp(),
             receipt,
         };
-        let receipts = self.receipt_files()?;
-        if receipts.len() as u64 >= limits.max_count {
-            return Err(capacity_failure(
-                "receiptCount",
-                limits.max_count,
-                receipts.len() as u64,
-                1,
-                self.expired_receipt_ids()?,
-            ));
-        }
         let path = self.receipt_path(&stored.receipt.receipt_id);
         let bytes = serialize_record(&stored, "receipt", &path)?;
         write_record(&path, &bytes, "receipt")?;
@@ -463,25 +453,37 @@ impl MutationStateStore {
         &self,
         receipt_id: &str,
     ) -> Result<(), ContractFailure> {
-        let mut stored = self.read_receipt(receipt_id)?;
-        if stored.receipt.session_synchronized {
-            return Ok(());
-        }
-        stored.receipt.session_synchronized = true;
-        let path = self.receipt_path(receipt_id);
-        let bytes = serialize_record(&stored, "receipt", &path)?;
-        write_record(&path, &bytes, "receipt")
+        self.update_receipt(receipt_id, |receipt| {
+            if receipt.session_synchronized {
+                return false;
+            }
+            receipt.session_synchronized = true;
+            true
+        })
     }
 
     pub(crate) fn mark_receipt_cleanup_complete(
         &self,
         receipt_id: &str,
     ) -> Result<(), ContractFailure> {
+        self.update_receipt(receipt_id, |receipt| {
+            if !receipt.cleanup_pending {
+                return false;
+            }
+            receipt.cleanup_pending = false;
+            true
+        })
+    }
+
+    fn update_receipt(
+        &self,
+        receipt_id: &str,
+        update: impl FnOnce(&mut ReceiptRecord) -> bool,
+    ) -> Result<(), ContractFailure> {
         let mut stored = self.read_receipt(receipt_id)?;
-        if !stored.receipt.cleanup_pending {
+        if !update(&mut stored.receipt) {
             return Ok(());
         }
-        stored.receipt.cleanup_pending = false;
         let path = self.receipt_path(receipt_id);
         let bytes = serialize_record(&stored, "receipt", &path)?;
         write_record(&path, &bytes, "receipt")
@@ -715,31 +717,18 @@ impl MutationStateStore {
             }
         }
         let receipts = self.read_all_receipts()?;
-        let mut visited = BTreeSet::new();
-        for record in &receipts {
-            if visited.contains(&record.receipt.receipt_id) {
-                continue;
-            }
-            let chain = receipt_chain(&receipts, &record.receipt.receipt_id);
-            visited.extend(chain.iter().map(|record| record.receipt.receipt_id.clone()));
-            if chain
-                .iter()
-                .all(|record| record.expires_unix_seconds <= now)
-                && !receipt_chain_protected(&chain)
-            {
-                for record in chain {
-                    let id = &record.receipt.receipt_id;
-                    let path = self.receipt_path(id);
-                    fs::remove_file(&path).map_err(|error| {
-                        state_failure(
-                            "receipt",
-                            &path,
-                            "An expired Receipt chain cannot be pruned.",
-                            error.raw_os_error(),
-                        )
-                    })?;
-                    removed.push(id.clone());
-                }
+        for chain in expired_receipt_chains(&receipts, now) {
+            for id in chain {
+                let path = self.receipt_path(&id);
+                fs::remove_file(&path).map_err(|error| {
+                    state_failure(
+                        "receipt",
+                        &path,
+                        "An expired Receipt chain cannot be pruned.",
+                        error.raw_os_error(),
+                    )
+                })?;
+                removed.push(id);
             }
         }
         Ok(removed)
@@ -758,23 +747,10 @@ impl MutationStateStore {
     fn expired_receipt_ids(&self) -> Result<Vec<String>, ContractFailure> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let receipts = self.read_all_receipts()?;
-        let mut expired = Vec::new();
-        let mut visited = BTreeSet::new();
-        for record in &receipts {
-            if visited.contains(&record.receipt.receipt_id) {
-                continue;
-            }
-            let chain = receipt_chain(&receipts, &record.receipt.receipt_id);
-            visited.extend(chain.iter().map(|record| record.receipt.receipt_id.clone()));
-            if chain
-                .iter()
-                .all(|record| record.expires_unix_seconds <= now)
-                && !receipt_chain_protected(&chain)
-            {
-                expired.extend(chain.iter().map(|record| record.receipt.receipt_id.clone()));
-            }
-        }
-        Ok(expired)
+        Ok(expired_receipt_chains(&receipts, now)
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     fn read_all_receipts(&self) -> Result<Vec<StoredReceipt>, ContractFailure> {
@@ -805,6 +781,31 @@ impl MutationStateStore {
     fn transaction_files(&self) -> Result<Vec<PathBuf>, ContractFailure> {
         record_files(&self.root.join("transactions"), "transaction")
     }
+}
+
+fn expired_receipt_chains(receipts: &[StoredReceipt], now: i64) -> Vec<Vec<String>> {
+    let mut expired = Vec::new();
+    let mut visited = BTreeSet::new();
+    for record in receipts {
+        if visited.contains(&record.receipt.receipt_id) {
+            continue;
+        }
+        let chain = receipt_chain(receipts, &record.receipt.receipt_id);
+        visited.extend(chain.iter().map(|record| record.receipt.receipt_id.clone()));
+        if chain
+            .iter()
+            .all(|record| record.expires_unix_seconds <= now)
+            && !receipt_chain_protected(&chain)
+        {
+            expired.push(
+                chain
+                    .iter()
+                    .map(|record| record.receipt.receipt_id.clone())
+                    .collect(),
+            );
+        }
+    }
+    expired
 }
 
 fn receipt_chain<'a>(receipts: &'a [StoredReceipt], start: &str) -> Vec<&'a StoredReceipt> {
@@ -844,12 +845,12 @@ fn receipt_chain_protected(chain: &[&StoredReceipt]) -> bool {
     !terminal_recovery && chain.iter().any(|record| record.receipt.cleanup_pending)
 }
 
-fn application_busy(preview_id: &str) -> ContractFailure {
+fn application_busy(preview_id: &str, message: &str) -> ContractFailure {
     ContractFailure {
         exit_code: 6,
         category: "mutation",
         code: "application_busy",
-        message: "A reserved Preview is owned by an active or recoverable Application.".to_owned(),
+        message: message.to_owned(),
         stage: "reserve",
         delivery: "not_applicable",
         retry: "safe",

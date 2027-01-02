@@ -139,8 +139,6 @@ def publish_crate(version: str) -> None:
     local_checksum = sha256(package)
     published_checksum = crates_io_checksum(version)
     if published_checksum is None:
-        if not os.environ.get("CARGO_REGISTRY_TOKEN"):
-            raise SystemExit("CARGO_REGISTRY_TOKEN is required")
         run(["cargo", "publish", "--locked"])
     elif published_checksum != local_checksum:
         raise SystemExit("the published crate checksum differs from this immutable tag")

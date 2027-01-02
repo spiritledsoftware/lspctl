@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import subprocess
 import tarfile
 import tempfile
@@ -80,7 +81,7 @@ def main() -> None:
         config = Path(env["XDG_CONFIG_HOME"]) / "lspctl/config.toml"
         if os.name == "nt":
             config = Path(env["APPDATA"]) / "lspctl/config.toml"
-        elif __import__("platform").system() == "Darwin":
+        elif platform.system() == "Darwin":
             config = Path(env["HOME"]) / "Library/Application Support/lspctl/config.toml"
         config.parent.mkdir(parents=True)
         config.write_text(

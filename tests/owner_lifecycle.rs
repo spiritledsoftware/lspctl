@@ -529,10 +529,7 @@ fn owner_serializes_simultaneous_agent_operations_in_fifo_order() {
             ])
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(marker.exists());
+        wait_for_write_marker(&marker, deadline);
         fs::write(&synchronized, "new\n").unwrap();
         query.join().unwrap()
     });
@@ -577,10 +574,7 @@ fn queued_operation_deadline_removes_work_before_dispatch() {
             ])
         });
         let marker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < marker_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(marker.exists());
+        wait_for_write_marker(&marker, marker_deadline);
         let expired = fixture.output(&[
             "raw",
             "--workspace",
@@ -693,10 +687,7 @@ fn force_stop_cancels_an_active_query_without_waiting_for_it() {
             ])
         });
         let marker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < marker_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(marker.exists());
+        wait_for_write_marker(&marker, marker_deadline);
 
         let started = std::time::Instant::now();
         let stopped = fixture.command(&[
@@ -1542,10 +1533,7 @@ fn graceful_stop_drains_the_active_query_and_rejects_new_work() {
             ])
         });
         let marker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !marker.exists() && std::time::Instant::now() < marker_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(marker.exists());
+        wait_for_write_marker(&marker, marker_deadline);
 
         let stop = scope.spawn(|| fixture.stop(workspace));
         let state_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1867,10 +1855,7 @@ fn graceful_stop_replies_cleanly_when_server_exits_during_active_query() {
             ])
         });
         let marker_deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < marker_deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(marker.exists());
+        wait_for_write_marker(&marker, marker_deadline);
 
         let stop = scope.spawn(|| fixture.stop(workspace));
         let state_deadline = Instant::now() + Duration::from_secs(2);

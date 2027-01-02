@@ -44,7 +44,6 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 toml = "1.2"
-tower-service = "0.3"
 url = "2"
 which = "8"
 

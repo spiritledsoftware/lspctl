@@ -47,11 +47,6 @@ pub(crate) struct ProtocolPosition {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedPosition {
-    pub(crate) protocol: ProtocolPosition,
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct DocumentSnapshot {
     pub(crate) path: PathBuf,
     pub(crate) uri: String,
@@ -423,8 +418,8 @@ pub(crate) fn resolve_source_position(
     line: u32,
     scalar_column: u32,
     encoding: PositionEncoding,
-) -> Result<ResolvedPosition, ContractFailure> {
-    let (_, line_text) = line_slice(text, line).ok_or_else(|| {
+) -> Result<ProtocolPosition, ContractFailure> {
+    let line_text = line_slice(text, line).ok_or_else(|| {
         invalid_position_failure(
             file,
             line,
@@ -444,13 +439,11 @@ pub(crate) fn resolve_source_position(
         PositionEncoding::Utf8 => byte_in_line,
         PositionEncoding::Utf16 => line_text[..byte_in_line].encode_utf16().count(),
     };
-    Ok(ResolvedPosition {
-        protocol: ProtocolPosition {
-            line,
-            character: u32::try_from(character).map_err(|_| {
-                invalid_position_failure(file, line, Some(scalar_column), "position is too large")
-            })?,
-        },
+    Ok(ProtocolPosition {
+        line,
+        character: u32::try_from(character).map_err(|_| {
+            invalid_position_failure(file, line, Some(scalar_column), "position is too large")
+        })?,
     })
 }
 
@@ -495,27 +488,24 @@ enum ReadAttemptError {
     Failure(ContractFailure),
 }
 
+fn read_io_failure(path: &Path, uri: &str, error: &io::Error) -> ReadAttemptError {
+    ReadAttemptError::Failure(document_failure(
+        "document_read_failed",
+        path,
+        5,
+        json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
+    ))
+}
+
 fn read_document_once(
     path: &Path,
     max_document_bytes: u64,
     uri: &str,
-) -> Result<(String, String, FileIdentity), ReadAttemptError> {
-    let mut file = File::open(path).map_err(|error| {
-        ReadAttemptError::Failure(document_failure(
-            "document_read_failed",
-            path,
-            5,
-            json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-        ))
-    })?;
-    let before_metadata = file.metadata().map_err(|error| {
-        ReadAttemptError::Failure(document_failure(
-            "document_read_failed",
-            path,
-            5,
-            json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-        ))
-    })?;
+) -> Result<(String, String), ReadAttemptError> {
+    let mut file = File::open(path).map_err(|error| read_io_failure(path, uri, &error))?;
+    let before_metadata = file
+        .metadata()
+        .map_err(|error| read_io_failure(path, uri, &error))?;
     if !before_metadata.is_file() {
         return Err(ReadAttemptError::Failure(document_failure(
             "document_read_failed",
@@ -532,27 +522,14 @@ fn read_document_once(
             max_document_bytes,
         )));
     }
-    let before = file_identity(&file, &before_metadata).map_err(|error| {
-        ReadAttemptError::Failure(document_failure(
-            "document_read_failed",
-            path,
-            5,
-            json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-        ))
-    })?;
+    let before = file_identity(&file, &before_metadata)
+        .map_err(|error| read_io_failure(path, uri, &error))?;
     let capacity = usize::try_from(before_metadata.len()).unwrap_or(usize::MAX);
     let mut bytes = Vec::with_capacity(capacity.min(1024 * 1024));
     (&mut file)
         .take(max_document_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| {
-            ReadAttemptError::Failure(document_failure(
-                "document_read_failed",
-                path,
-                5,
-                json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-            ))
-        })?;
+        .map_err(|error| read_io_failure(path, uri, &error))?;
     if bytes.len() as u64 > max_document_bytes {
         return Err(ReadAttemptError::Failure(document_too_large(
             path,
@@ -564,33 +541,12 @@ fn read_document_once(
     let after_handle = file
         .metadata()
         .and_then(|metadata| file_identity(&file, &metadata))
-        .map_err(|error| {
-            ReadAttemptError::Failure(document_failure(
-                "document_read_failed",
-                path,
-                5,
-                json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-            ))
-        })?;
-    let after_path_file = File::open(path).map_err(|error| {
-        ReadAttemptError::Failure(document_failure(
-            "document_read_failed",
-            path,
-            5,
-            json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-        ))
-    })?;
+        .map_err(|error| read_io_failure(path, uri, &error))?;
+    let after_path_file = File::open(path).map_err(|error| read_io_failure(path, uri, &error))?;
     let after_path = after_path_file
         .metadata()
         .and_then(|metadata| file_identity(&after_path_file, &metadata))
-        .map_err(|error| {
-            ReadAttemptError::Failure(document_failure(
-                "document_read_failed",
-                path,
-                5,
-                json!({"uri": uri, "reason": error.to_string(), "osCode": error.raw_os_error()}),
-            ))
-        })?;
+        .map_err(|error| read_io_failure(path, uri, &error))?;
     if before != after_handle || before != after_path || before.length != bytes.len() as u64 {
         return Err(ReadAttemptError::Changed(
             identity_json(&before),
@@ -606,7 +562,7 @@ fn read_document_once(
             json!({"uri": uri}),
         ))
     })?;
-    Ok((text, digest, before))
+    Ok((text, digest))
 }
 
 fn modified_nanos(metadata: &Metadata) -> Option<u128> {
@@ -648,14 +604,6 @@ fn file_identity(file: &File, metadata: &Metadata) -> io::Result<FileIdentity> {
         modified_nanos: modified_nanos(metadata),
         volume_serial: Some(information.dwVolumeSerialNumber),
         file_index: Some(file_index),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn file_identity(_file: &File, metadata: &Metadata) -> io::Result<FileIdentity> {
-    Ok(FileIdentity {
-        length: metadata.len(),
-        modified_nanos: modified_nanos(metadata),
     })
 }
 
@@ -702,7 +650,7 @@ fn nearest_project_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn line_slice(text: &str, wanted_line: u32) -> Option<(usize, &str)> {
+fn line_slice(text: &str, wanted_line: u32) -> Option<&str> {
     let mut line = 0_u32;
     let mut start = 0;
     for (offset, byte) in text.bytes().enumerate() {
@@ -713,13 +661,13 @@ fn line_slice(text: &str, wanted_line: u32) -> Option<(usize, &str)> {
                 } else {
                     offset
                 };
-                return Some((start, &text[start..end]));
+                return Some(&text[start..end]);
             }
             line = line.saturating_add(1);
             start = offset + 1;
         }
     }
-    (line == wanted_line).then_some((start, &text[start..]))
+    (line == wanted_line).then_some(&text[start..])
 }
 
 fn byte_offset_for_scalar(line: &str, scalar_column: u32) -> Option<usize> {
@@ -814,7 +762,7 @@ mod tests {
         let file = Path::new("unicode.rs");
         let utf8 = resolve_source_position(file, text, 1, 2, PositionEncoding::Utf8).unwrap();
         let utf16 = resolve_source_position(file, text, 1, 2, PositionEncoding::Utf16).unwrap();
-        assert_eq!(utf8.protocol.character, 5);
-        assert_eq!(utf16.protocol.character, 3);
+        assert_eq!(utf8.character, 5);
+        assert_eq!(utf16.character, 3);
     }
 }

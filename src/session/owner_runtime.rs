@@ -12,7 +12,7 @@ use std::{
 };
 
 use ::time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use async_lsp::{AnyRequest, ErrorCode, ResponseError, router::Router};
+use async_lsp::{AnyRequest, ErrorCode, ResponseError};
 use atomic_write_file::AtomicWriteFile;
 use serde_json::{Value, json};
 use tokio::{
@@ -22,7 +22,6 @@ use tokio::{
     task::JoinHandle,
     time::{self as tokio_time, Instant as TokioInstant},
 };
-use tower_service::Service;
 use url::Url;
 
 use super::{
@@ -43,7 +42,7 @@ use super::{
 };
 use crate::{
     contract::ContractFailure,
-    workspace::{DiagnosticCache, DocumentStore, SynchronizationEvent},
+    workspace::{DiagnosticCache, DocumentSnapshot, DocumentStore, SynchronizationEvent},
 };
 
 const TRACE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
@@ -224,7 +223,6 @@ struct LspRuntime {
     reader: Option<JsonRpcFrameReader<tokio::process::ChildStdout>>,
     frames: Option<mpsc::Receiver<Result<Option<JsonRpcFrame>, String>>>,
     reader_quiescence: Option<mpsc::Sender<ReaderQuiescenceRequest>>,
-    reader_task: Option<JoinHandle<()>>,
     writer: JsonRpcFrameWriter<tokio::process::ChildStdin>,
     fatal_transport_failure: Option<Value>,
     stderr: mpsc::Receiver<String>,
@@ -272,12 +270,9 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         server: bootstrap.server.clone(),
         owner_pid: std::process::id(),
         started_at,
-        state: "starting".to_owned(),
+        state: "initializing".to_owned(),
         failure: None,
     };
-    write_endpoint(&bootstrap.endpoint_path, &endpoint)?;
-
-    endpoint.state = "initializing".to_owned();
     write_endpoint(&bootstrap.endpoint_path, &endpoint)?;
 
     let started = Instant::now();
@@ -361,7 +356,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             let _ = pending
                 .response
                 .send(OwnerResponse::success(&bootstrap.owner_generation, result));
-            let _ = tokio_time::timeout(Duration::from_secs(1), pending.delivered).await;
+            wait_for_owner_response_flush(pending.delivered).await;
             break;
         }
         let idle_sleep = tokio_time::sleep_until(TokioInstant::from_std(idle_deadline));
@@ -492,7 +487,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                             }
                             Err(failure) => OwnerResponse::failure(
                                 &bootstrap.owner_generation,
-                                contract_failure_value(failure),
+                                contract_failure_value(&failure),
                             ),
                         };
                         let _ = pending.response.send(response);
@@ -502,36 +497,10 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                     }
                     OwnerRequest::RefreshDocuments { file_operations } => {
                         let deadline = TokioInstant::now() + lsp.shutdown_timeout;
-                        let file_operations_delivered = lsp
-                            .send_file_operation_notifications(&file_operations, deadline)
-                            .await
-                            .is_ok();
-                        let (outcomes, failures) = lsp.documents.refresh_open_documents(
-                            lsp.negotiated.text_synchronization,
-                        );
-                        let mut changed = Vec::new();
-                        let mut delivery_failed = false;
-                        for outcome in outcomes {
-                            if !outcome.events.is_empty() {
-                                changed.push(outcome.snapshot.uri.clone());
-                            }
-                            if lsp.send_synchronization_events(outcome.events, deadline).await.is_err() {
-                                delivery_failed = true;
-                            }
-                        }
-                        let pending_events = lsp.documents.drain_pending_events();
-                        if lsp
-                            .send_synchronization_events(pending_events, deadline)
-                            .await
-                            .is_err()
-                        {
-                            delivery_failed = true;
-                        }
-                        let result = json!({
-                            "changedUris": changed,
-                            "failures": failures.iter().map(contract_failure_ref_value).collect::<Vec<_>>(),
-                            "delivered": file_operations_delivered && !delivery_failed && failures.is_empty()
-                        });
+                        let (changed, failures, delivered) = lsp
+                            .synchronize_open_documents_after_change(&file_operations, deadline)
+                            .await;
+                        let result = json!({"changedUris": changed, "failures": failures.iter().map(contract_failure_value).collect::<Vec<_>>(), "delivered": delivered});
                         let _ = pending.response.send(OwnerResponse::success(&bootstrap.owner_generation, result));
                         if lsp.fatal_transport_failure.is_some() || !lsp.writer.is_reusable() {
                             wait_for_owner_response_flush(pending.delivered).await;
@@ -786,7 +755,6 @@ impl LspRuntime {
             reader: Some(JsonRpcFrameReader::with_body_limit(stdout, body_limit)),
             frames: None,
             reader_quiescence: None,
-            reader_task: None,
             writer: JsonRpcFrameWriter::with_body_limit(stdin, body_limit),
             fatal_transport_failure: None,
             stderr: stderr_rx,
@@ -818,7 +786,7 @@ impl LspRuntime {
             shutdown_timeout: Duration::from_millis(settings.shutdown_timeout_ms),
             max_partial_result_bytes: settings.max_partial_result_bytes,
             log: SessionLog::default(),
-            startup_trace: settings.trace_initialization.then(ProtocolTrace::new),
+            startup_trace: settings.trace_initialization.then(ProtocolTrace::default),
             preview_settings: settings.previews.clone(),
             receipt_settings: settings.receipts.clone(),
             mutation_settings: settings.mutation.clone(),
@@ -856,7 +824,7 @@ impl LspRuntime {
         let (quiescence_sender, mut quiescence_receiver) = mpsc::channel(1);
         self.frames = Some(receiver);
         self.reader_quiescence = Some(quiescence_sender);
-        self.reader_task = Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 let read = reader.read_json_rpc_frame_with_bytes();
                 tokio::pin!(read);
@@ -883,7 +851,7 @@ impl LspRuntime {
                     }
                 }
             }
-        }));
+        });
     }
 
     fn server_stderr_tail(&self) -> String {
@@ -928,7 +896,7 @@ impl LspRuntime {
                 "workDoneToken": "lspctl-initialize-1"
             }
         });
-        self.write_lsp_message(&request, true, deadline).await?;
+        self.write_startup_message(&request, deadline).await?;
         let initialize_result = loop {
             tokio::select! {
                 _ = tokio_time::sleep_until(deadline) => {
@@ -963,9 +931,8 @@ impl LspRuntime {
         };
         self.negotiated = normalize_initialize_result(initialize_result)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-        self.write_lsp_message(
+        self.write_startup_message(
             &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
-            true,
             deadline,
         )
         .await
@@ -990,7 +957,7 @@ impl LspRuntime {
                     }
                 })
             };
-            return self.write_lsp_message(&response, true, deadline).await;
+            return self.write_startup_message(&response, deadline).await;
         }
         self.handle_notification(&message, None);
         Ok(())
@@ -1041,7 +1008,7 @@ impl LspRuntime {
         if let Err(failure) = self.synchronize_documents(&documents, deadline).await {
             let _ = response.send(OwnerResponse::failure(
                 owner_generation,
-                contract_failure_value(failure),
+                contract_failure_value(&failure),
             ));
             if self.fatal_transport_failure.is_some() || !self.writer.is_reusable() {
                 wait_for_owner_response_flush(delivered).await;
@@ -1072,7 +1039,7 @@ impl LspRuntime {
             .cloned();
         let mut trace = trace_protocol.then(|| self.startup_trace.take().unwrap_or_default());
         if let Err(error) = self
-            .write_lsp_message_traced(&request, trace.as_mut(), deadline)
+            .write_lsp_message(&request, trace.as_mut(), deadline)
             .await
         {
             let mut failure = transport_failure(&error);
@@ -1181,7 +1148,7 @@ impl LspRuntime {
                         OwnerResponse::success(owner_generation, output)
                     }
                     Err(failure) => {
-                        let mut failure = contract_failure_value(failure);
+                        let mut failure = contract_failure_value(&failure);
                         attach_dispatch_evidence(&mut failure, &mut query);
                         OwnerResponse::failure(owner_generation, failure)
                     }
@@ -1253,7 +1220,7 @@ impl LspRuntime {
                         });
                         self.write_lsp_message(
                             &cancel,
-                            false,
+                            None,
                             query.cancellation.as_ref().unwrap().deadline,
                         )
                         .await
@@ -1456,16 +1423,21 @@ impl LspRuntime {
             .and_then(|id| active.get(&id))
             .map_or(0, |query| query.apply_edit_ledger.len() as u64);
         let label = message.pointer("/params/label").and_then(Value::as_str);
-        let Some(edit) = message.pointer("/params/edit").cloned() else {
+        let reject = |active: &mut BTreeMap<i64, ActiveQuery>,
+                      outcome: &str,
+                      failure_reason: &str,
+                      failed_change: Option<&Value>| {
             if let Some(query) = candidate.and_then(|id| active.get_mut(&id)) {
-                query.apply_edit_ledger.push(json!({
-                    "ordinal": ordinal,
-                    "label": label,
-                    "applied": false,
-                    "outcome": "rejected",
-                    "failureReason": "invalid_workspace_edit"
-                }));
+                let mut ledger = json!({"ordinal": ordinal, "label": label, "applied": false, "outcome": outcome, "failureReason": failure_reason});
+                if let Some(value) = failed_change.filter(|value| !value.is_null()) {
+                    ledger["failedChange"] = value.clone();
+                }
+                query.apply_edit_ledger.push(ledger);
             }
+            json!({"jsonrpc": "2.0", "id": callback_id.clone(), "result": {"applied": false, "failureReason": failure_reason}})
+        };
+        let Some(edit) = message.pointer("/params/edit").cloned() else {
+            reject(active, "rejected", "invalid_workspace_edit", None);
             return json_rpc_error(
                 callback_id,
                 -32602,
@@ -1515,22 +1487,7 @@ impl LspRuntime {
                     compact_json_object(&mut result);
                     json!({"jsonrpc": "2.0", "id": callback_id, "result": result})
                 }
-                Err(failure) => {
-                    if let Some(query) = candidate.and_then(|id| active.get_mut(&id)) {
-                        query.apply_edit_ledger.push(json!({
-                            "ordinal": ordinal,
-                            "label": label,
-                            "applied": false,
-                            "outcome": "rejected",
-                            "failureReason": failure.code
-                        }));
-                    }
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": callback_id,
-                        "result": {"applied": false, "failureReason": failure.code}
-                    })
-                }
+                Err(failure) => reject(active, "rejected", failure.code, None),
             };
         }
 
@@ -1538,22 +1495,7 @@ impl LspRuntime {
         if active[&candidate].apply_edit_ledger.len() as u64
             >= self.mutation_settings.max_preauthorized_callbacks
         {
-            active
-                .get_mut(&candidate)
-                .unwrap()
-                .apply_edit_ledger
-                .push(json!({
-                    "ordinal": ordinal,
-                    "label": label,
-                    "applied": false,
-                    "outcome": "rejected",
-                    "failureReason": "resource_limit_exceeded"
-                }));
-            return json!({
-                "jsonrpc": "2.0",
-                "id": callback_id,
-                "result": {"applied": false, "failureReason": "resource_limit_exceeded"}
-            });
+            return reject(active, "rejected", "resource_limit_exceeded", None);
         }
 
         // Application calls this hook after the filesystem commit and before
@@ -1642,25 +1584,12 @@ impl LspRuntime {
                     "recovery_required" | "recovery_evidence_invalid" => "recovery_required",
                     _ => "rejected",
                 };
-                let mut ledger = json!({
-                    "ordinal": ordinal,
-                    "label": label,
-                    "applied": false,
-                    "outcome": outcome,
-                    "failureReason": failure.code,
-                    "failedChange": failure.data.get("failedChange")
-                });
-                compact_json_object(&mut ledger);
-                active
-                    .get_mut(&candidate)
-                    .unwrap()
-                    .apply_edit_ledger
-                    .push(ledger);
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": callback_id,
-                    "result": {"applied": false, "failureReason": failure.code}
-                })
+                reject(
+                    active,
+                    outcome,
+                    failure.code,
+                    failure.data.get("failedChange"),
+                )
             }
         }
     }
@@ -1670,6 +1599,40 @@ impl LspRuntime {
         file_operations: &[Value],
         deadline: TokioInstant,
     ) -> bool {
+        self.synchronize_open_documents_after_change(file_operations, deadline)
+            .await
+            .2
+    }
+
+    async fn refresh_document(
+        &mut self,
+        document: &OwnerDocumentInput,
+        deadline: TokioInstant,
+    ) -> Result<DocumentSnapshot, ContractFailure> {
+        match self.documents.refresh(
+            &document.path,
+            &document.language_id,
+            self.negotiated.text_synchronization,
+        ) {
+            Ok(outcome) => {
+                self.send_synchronization_events(outcome.events, deadline)
+                    .await?;
+                Ok(outcome.snapshot)
+            }
+            Err(failure) => {
+                let pending_events = self.documents.drain_pending_events();
+                self.send_synchronization_events(pending_events, deadline)
+                    .await?;
+                Err(failure)
+            }
+        }
+    }
+
+    async fn synchronize_open_documents_after_change(
+        &mut self,
+        file_operations: &[Value],
+        deadline: TokioInstant,
+    ) -> (Vec<String>, Vec<ContractFailure>, bool) {
         let file_operations_delivered = self
             .send_file_operation_notifications(file_operations, deadline)
             .await
@@ -1677,19 +1640,30 @@ impl LspRuntime {
         let (outcomes, failures) = self
             .documents
             .refresh_open_documents(self.negotiated.text_synchronization);
-        let mut synchronized = failures.is_empty();
+        let mut changed = Vec::new();
+        let mut delivered = true;
         for outcome in outcomes {
-            synchronized &= self
+            if !outcome.events.is_empty() {
+                changed.push(outcome.snapshot.uri.clone());
+            }
+            if self
                 .send_synchronization_events(outcome.events, deadline)
                 .await
-                .is_ok();
+                .is_err()
+            {
+                delivered = false;
+            }
         }
         let pending_events = self.documents.drain_pending_events();
-        let pending_delivered = self
+        if self
             .send_synchronization_events(pending_events, deadline)
             .await
-            .is_ok();
-        file_operations_delivered && synchronized && pending_delivered
+            .is_err()
+        {
+            delivered = false;
+        }
+        let delivered = file_operations_delivered && delivered && failures.is_empty();
+        (changed, failures, delivered)
     }
 
     async fn maintain_active_queries(
@@ -1737,7 +1711,7 @@ impl LspRuntime {
                         "method": "$/cancelRequest",
                         "params": {"id": id}
                     }),
-                    false,
+                    None,
                     active[&id].cancellation.as_ref().unwrap().deadline,
                 )
                 .await
@@ -1769,22 +1743,8 @@ impl LspRuntime {
         deadline: TokioInstant,
     ) -> Result<(), ContractFailure> {
         for document in documents {
-            let outcome = match self.documents.refresh(
-                &document.path,
-                &document.language_id,
-                self.negotiated.text_synchronization,
-            ) {
-                Ok(outcome) => outcome,
-                Err(failure) => {
-                    let pending_events = self.documents.drain_pending_events();
-                    self.send_synchronization_events(pending_events, deadline)
-                        .await?;
-                    return Err(failure);
-                }
-            };
-            self.send_synchronization_events(outcome.events, deadline)
-                .await?;
-            if outcome.snapshot.digest != document.expected_digest {
+            let snapshot = self.refresh_document(document, deadline).await?;
+            if snapshot.digest != document.expected_digest {
                 return Err(ContractFailure {
                     exit_code: 5,
                     category: "query",
@@ -1793,11 +1753,7 @@ impl LspRuntime {
                     stage: "synchronize",
                     delivery: "not_sent",
                     retry: "safe",
-                    data: json!({
-                        "uri": outcome.snapshot.uri,
-                        "before": {"digest": document.expected_digest},
-                        "after": {"digest": outcome.snapshot.digest}
-                    }),
+                    data: json!({"uri": snapshot.uri, "before": {"digest": document.expected_digest}, "after": {"digest": snapshot.digest}}),
                 });
             }
         }
@@ -1889,7 +1845,7 @@ impl LspRuntime {
             "mode": mode,
             "bestEffort": refresh_open_documents,
             "before": before,
-            "failures": failures.iter().map(contract_failure_ref_value).collect::<Vec<_>>(),
+            "failures": failures.iter().map(contract_failure_value).collect::<Vec<_>>(),
             "postResponseChanged": []
         })
     }
@@ -1903,28 +1859,10 @@ impl LspRuntime {
     ) -> Result<Vec<Value>, ContractFailure> {
         let mut changed = Vec::new();
         for document in documents {
-            let outcome = match self.documents.refresh(
-                &document.path,
-                &document.language_id,
-                self.negotiated.text_synchronization,
-            ) {
-                Ok(outcome) => outcome,
-                Err(failure) => {
-                    let pending_events = self.documents.drain_pending_events();
-                    self.send_synchronization_events(pending_events, deadline)
-                        .await?;
-                    return Err(failure);
-                }
-            };
-            self.send_synchronization_events(outcome.events, deadline)
-                .await?;
-            if outcome.snapshot.digest != document.expected_digest {
+            let snapshot = self.refresh_document(document, deadline).await?;
+            if snapshot.digest != document.expected_digest {
                 if raw_request {
-                    changed.push(json!({
-                        "uri": outcome.snapshot.uri,
-                        "beforeDigest": document.expected_digest,
-                        "afterDigest": outcome.snapshot.digest
-                    }));
+                    changed.push(json!({"uri": snapshot.uri, "beforeDigest": document.expected_digest, "afterDigest": snapshot.digest}));
                     continue;
                 }
                 return Err(ContractFailure {
@@ -1937,12 +1875,7 @@ impl LspRuntime {
                     stage: "validate_result",
                     delivery: "sent",
                     retry: "after_change",
-                    data: json!({
-                        "uri": outcome.snapshot.uri,
-                        "beforeDigest": document.expected_digest,
-                        "afterDigest": outcome.snapshot.digest,
-                        "serverResult": server_result
-                    }),
+                    data: json!({"uri": snapshot.uri, "beforeDigest": document.expected_digest, "afterDigest": snapshot.digest, "serverResult": server_result}),
                 });
             }
         }
@@ -1975,7 +1908,7 @@ impl LspRuntime {
                     })
                 }
             };
-            if let Err(error) = self.write_lsp_message(&notification, false, deadline).await {
+            if let Err(error) = self.write_lsp_message(&notification, None, deadline).await {
                 // Even pre-write rejection leaves committed Documents divergent, though the
                 // byte stream itself is reusable. Retire through the existing fatal path.
                 self.fatal_transport_failure
@@ -2036,7 +1969,7 @@ impl LspRuntime {
                     "method": method,
                     "params": {"files": files}
                 }),
-                false,
+                None,
                 deadline,
             )
             .await
@@ -2109,17 +2042,12 @@ impl LspRuntime {
         if method == "workspace/diagnostic/refresh" {
             self.diagnostics.invalidate_pull_result_ids();
         }
-        let context = CallbackContext {
+        let mut context = CallbackContext {
             settings: self.settings.clone(),
             workspace_uri: self.workspace_uri.clone(),
             workspace_path: self.workspace_path.clone(),
             workspace_folder: self.workspace_folder.clone(),
         };
-        let mut router = Router::new(context);
-        router.unhandled_request(|state, request| {
-            let result = route_callback(state, &request.method, request.params);
-            async move { result }
-        });
         let request = match serde_json::from_value::<AnyRequest>(message) {
             Ok(request) => request,
             Err(error) => {
@@ -2131,7 +2059,7 @@ impl LspRuntime {
                 );
             }
         };
-        match router.call(request).await {
+        match route_callback(&mut context, &request.method, request.params) {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
         }
@@ -2254,7 +2182,7 @@ impl LspRuntime {
         if self
             .write_lsp_message(
                 &json!({"jsonrpc": "2.0", "id": id, "method": "shutdown"}),
-                false,
+                None,
                 deadline,
             )
             .await
@@ -2307,11 +2235,7 @@ impl LspRuntime {
             }
             if self.fatal_transport_failure.is_none() && self.writer.is_reusable() {
                 let _ = self
-                    .write_lsp_message(
-                        &json!({"jsonrpc": "2.0", "method": "exit"}),
-                        false,
-                        deadline,
-                    )
+                    .write_lsp_message(&json!({"jsonrpc": "2.0", "method": "exit"}), None, deadline)
                     .await;
             }
         }
@@ -2355,19 +2279,6 @@ impl LspRuntime {
     async fn write_lsp_message(
         &mut self,
         message: &Value,
-        startup: bool,
-        deadline: TokioInstant,
-    ) -> io::Result<()> {
-        let bytes = self.write_lsp_frame(message, deadline).await?;
-        if startup && let Some(trace) = &mut self.startup_trace {
-            trace.push("client_to_server", &bytes.0, &bytes.1, message);
-        }
-        Ok(())
-    }
-
-    async fn write_lsp_message_traced(
-        &mut self,
-        message: &Value,
         trace: Option<&mut ProtocolTrace>,
         deadline: TokioInstant,
     ) -> io::Result<()> {
@@ -2376,6 +2287,19 @@ impl LspRuntime {
             trace.push("client_to_server", &header, &body, message);
         }
         Ok(())
+    }
+
+    async fn write_startup_message(
+        &mut self,
+        message: &Value,
+        deadline: TokioInstant,
+    ) -> io::Result<()> {
+        let mut trace = self.startup_trace.take();
+        let result = self
+            .write_lsp_message(message, trace.as_mut(), deadline)
+            .await;
+        self.startup_trace = trace;
+        result
     }
 }
 
@@ -2853,10 +2777,6 @@ struct ProtocolTrace {
 }
 
 impl ProtocolTrace {
-    fn new() -> Self {
-        Self::default()
-    }
-
     fn push(&mut self, direction: &str, header: &[u8], body: &[u8], message: &Value) {
         let size = header.len().saturating_add(body.len());
         if self.retained_bytes.saturating_add(size) > TRACE_CAPACITY_BYTES {
@@ -2973,19 +2893,7 @@ fn server_error_failure(error: &Value) -> Value {
     failure
 }
 
-fn contract_failure_value(failure: ContractFailure) -> Value {
-    json!({
-        "category": failure.category,
-        "code": failure.code,
-        "message": failure.message,
-        "stage": failure.stage,
-        "delivery": failure.delivery,
-        "retry": failure.retry,
-        "data": failure.data
-    })
-}
-
-fn contract_failure_ref_value(failure: &ContractFailure) -> Value {
+fn contract_failure_value(failure: &ContractFailure) -> Value {
     json!({
         "category": failure.category,
         "code": failure.code,

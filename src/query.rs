@@ -590,7 +590,8 @@ pub(crate) fn compose(
     capabilities: &Capabilities,
     diagnostics: Option<&DiagnosticCache>,
 ) -> Result<ComposedQuery, ContractFailure> {
-    let command = QueryCommand::from_path(invocation.command_path()).ok_or_else(unknown_query)?;
+    let command = QueryCommand::from_path(invocation.command_path())
+        .ok_or_else(|| input_failure("The command is not a Query."))?;
     let page = command.paged().then(|| page(invocation)).transpose()?;
     let document_uri = document.map(|document| document.uri.clone());
     if command != QueryCommand::Raw {
@@ -1163,10 +1164,10 @@ fn source_position(
         .map_err(|_| input_failure("A source line is too large."))?;
     let column = u32::try_from(required_usize(invocation, column)?)
         .map_err(|_| input_failure("A source column is too large."))?;
-    Ok(resolve_source_position(&document.path, &document.text, line, column, encoding)?.protocol)
+    resolve_source_position(&document.path, &document.text, line, column, encoding)
 }
 
-fn page(invocation: &ParsedInvocation) -> Result<Page, ContractFailure> {
+pub(crate) fn page(invocation: &ParsedInvocation) -> Result<Page, ContractFailure> {
     let page = Page {
         offset: optional_usize(invocation, "--offset")?.unwrap_or(0),
         limit: optional_usize(invocation, "--limit")?.unwrap_or(100),
@@ -1175,6 +1176,19 @@ fn page(invocation: &ParsedInvocation) -> Result<Page, ContractFailure> {
         return Err(input_failure("The page limit must be between 1 and 1000."));
     }
     Ok(page)
+}
+
+pub(crate) fn page_records<T>(records: Vec<T>, Page { offset, limit }: Page) -> (Vec<T>, Value) {
+    let total = records.len();
+    let returned = records
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let complete = offset.saturating_add(returned.len()) >= total;
+    let next = (!complete).then_some(offset + returned.len());
+    let page = json!({"offset": offset, "limit": limit, "returned": returned.len(), "complete": complete, "nextOffset": next});
+    (returned, page)
 }
 
 fn optional_usize(
@@ -1258,27 +1272,42 @@ fn optional_json_input(
     json_flag: &str,
     file_flag: &str,
 ) -> Result<Option<Value>, ContractFailure> {
-    if let Some(value) = invocation.option_string(json_flag) {
-        return serde_json::from_str(&value)
-            .map(Some)
-            .map_err(|error| invalid_json_input(json_flag, None, &error));
-    }
-    let Some(path) = invocation.option_path(file_flag) else {
+    let Some((text, path)) = read_json_text(invocation, json_flag, file_flag, true)
+        .map_err(|(path, error)| input_read_failure(file_flag, path.as_ref(), &error))?
+    else {
         return Ok(None);
     };
-    let contents = if path.as_os_str() == "-" {
-        let mut contents = String::new();
-        io::stdin()
-            .read_to_string(&mut contents)
-            .map_err(|error| input_read_failure(file_flag, None, &error))?;
-        contents
-    } else {
-        fs::read_to_string(&path)
-            .map_err(|error| input_read_failure(file_flag, Some(&path), &error))?
+    serde_json::from_str(&text).map(Some).map_err(|error| {
+        let source = if path.is_some() { file_flag } else { json_flag };
+        invalid_json_input(source, path.as_ref(), &error)
+    })
+}
+
+pub(crate) type JsonInputRead =
+    Result<Option<(String, Option<PathBuf>)>, (Option<PathBuf>, io::Error)>;
+
+pub(crate) fn read_json_text(
+    invocation: &ParsedInvocation,
+    inline_option: &str,
+    file_option: &str,
+    stdin_enabled: bool,
+) -> JsonInputRead {
+    if let Some(value) = invocation.option_string(inline_option) {
+        return Ok(Some((value, None)));
+    }
+    let Some(path) = invocation.option_path(file_option) else {
+        return Ok(None);
     };
-    serde_json::from_str(&contents)
-        .map_err(|error| invalid_json_input(file_flag, Some(&path), &error))
-        .map(Some)
+    let text = if stdin_enabled && path.as_os_str() == "-" {
+        let mut text = String::new();
+        io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| (None, error))?;
+        text
+    } else {
+        fs::read_to_string(&path).map_err(|error| (Some(path.clone()), error))?
+    };
+    Ok(Some((text, Some(path))))
 }
 
 fn input_read_failure(source: &str, path: Option<&PathBuf>, error: &io::Error) -> ContractFailure {
@@ -1290,11 +1319,9 @@ fn input_read_failure(source: &str, path: Option<&PathBuf>, error: &io::Error) -
         stage: "read_input",
         delivery: "not_applicable",
         retry: "after_change",
-        data: compact_object(json!({
-            "source": source,
-            "path": path.map(|path| path.to_string_lossy().into_owned()),
-            "osCode": error.raw_os_error(),
-        })),
+        data: compact_object(
+            json!({"source": source, "path": path.map(|path| path.to_string_lossy().into_owned()), "osCode": error.raw_os_error()}),
+        ),
     }
 }
 
@@ -1311,12 +1338,9 @@ fn invalid_json_input(
         stage: "read_input",
         delivery: "not_applicable",
         retry: "never",
-        data: compact_object(json!({
-            "source": source,
-            "path": path.map(|path| path.to_string_lossy().into_owned()),
-            "line": error.line(),
-            "column": error.column(),
-        })),
+        data: compact_object(
+            json!({"source": source, "path": path.map(|path| path.to_string_lossy().into_owned()), "line": error.line(), "column": error.column()}),
+        ),
     }
 }
 
@@ -1770,10 +1794,11 @@ fn document_diagnostic_envelope(
 ) -> Result<Value, ContractFailure> {
     let uri = composed.document_uri.as_deref().unwrap();
     let raw_contains_unchanged = diagnostic_report_contains_unchanged(&result);
-    require_cached_unchanged_report(uri, &result, diagnostics, "$")?;
+    require_cached_unchanged_report("textDocument/diagnostic", uri, &result, diagnostics, "$")?;
     if let Some(related) = result.get("relatedDocuments").and_then(Value::as_object) {
         for (related_uri, related_report) in related {
             require_cached_unchanged_report(
+                "textDocument/diagnostic",
                 related_uri,
                 related_report,
                 diagnostics,
@@ -1809,6 +1834,7 @@ fn document_diagnostic_envelope(
 }
 
 fn require_cached_unchanged_report(
+    method: &str,
     uri: &str,
     report: &Value,
     diagnostics: &DiagnosticCache,
@@ -1818,7 +1844,7 @@ fn require_cached_unchanged_report(
         && diagnostics.pull_result_id(uri).is_none()
     {
         return Err(invalid_result(
-            "textDocument/diagnostic",
+            method,
             "a cached full report for an unchanged diagnostic result",
             json_path,
         ));
@@ -1856,15 +1882,13 @@ fn workspace_diagnostic_envelope(
 ) -> Result<Value, ContractFailure> {
     for (index, item) in result["items"].as_array().unwrap().iter().enumerate() {
         let uri = item["uri"].as_str().unwrap();
-        if item.get("kind").and_then(Value::as_str) == Some("unchanged")
-            && diagnostics.pull_result_id(uri).is_none()
-        {
-            return Err(invalid_result(
-                composed.command.method().unwrap(),
-                "a cached full report for an unchanged diagnostic result",
-                &format!("$.items[{index}]"),
-            ));
-        }
+        require_cached_unchanged_report(
+            composed.command.method().unwrap(),
+            uri,
+            item,
+            diagnostics,
+            &format!("$.items[{index}]"),
+        )?;
     }
     let diagnostic = diagnostics.apply_workspace_pull_report(result);
     if diagnostic_report_contains_unchanged(&diagnostic.effective_report) {
@@ -2075,16 +2099,9 @@ fn add_page(envelope: &mut Value, page: Page, method: &str) -> Result<(), Contra
             "$",
         ));
     };
-    let total = items.len();
-    let returned_items = items
-        .drain(..)
-        .skip(page.offset)
-        .take(page.limit)
-        .collect::<Vec<_>>();
-    let returned = returned_items.len();
+    let (returned_items, page) = page_records(std::mem::take(items), page);
     *items = returned_items;
-    let complete = page.offset.saturating_add(returned) >= total;
-    envelope["page"] = json!({"offset": page.offset, "limit": page.limit, "returned": returned, "complete": complete, "nextOffset": (!complete).then_some(page.offset + returned)});
+    envelope["page"] = page;
     Ok(())
 }
 
@@ -2111,10 +2128,6 @@ fn input_failure(message: &str) -> ContractFailure {
         retry: "never",
         data: json!({"problems": []}),
     }
-}
-
-fn unknown_query() -> ContractFailure {
-    input_failure("The command is not a Query.")
 }
 
 fn invalid_result(method: &str, expected: &str, json_path: &str) -> ContractFailure {
