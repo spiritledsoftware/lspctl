@@ -7,6 +7,12 @@ import {
   useCurrentFrame,
 } from "remotion";
 import {
+  jsonLine,
+  JsonBlock,
+  JsonLines,
+  type JsonLine,
+} from "../components/JsonBlock";
+import {
   AnimatedEntrance,
   SceneEyebrow,
   SWISS_EASE,
@@ -53,6 +59,24 @@ const LOCATIONS: readonly LocationRow[] = [
     col: 18,
     role: "call site",
   },
+];
+
+const QUERY_JSON_HEADER_LINES: readonly JsonLine[] = [
+  jsonLine(0, "{"),
+  jsonLine(
+    24,
+    '"schemaVersion": 1, "ok": true, "method": "textDocument/references",',
+    { true: { bold: true } },
+  ),
+  jsonLine(24, '"page": { "returned": 5, "complete": true },', {
+    5: { color: COLORS.emeraldBright, bold: true },
+  }),
+  jsonLine(24, '"result": ['),
+];
+
+const QUERY_JSON_FOOTER_LINES: readonly JsonLine[] = [
+  jsonLine(24, "]"),
+  jsonLine(0, "}"),
 ];
 
 export const Scene2WarmQuery: React.FC = () => {
@@ -180,66 +204,14 @@ export const Scene2WarmQuery: React.FC = () => {
             />
 
             {/* JSON Envelope */}
-            <div
-              style={{
-                opacity: jsonOpacity,
-                marginTop: 22,
-                padding: "20px 22px",
-                backgroundColor: COLORS.darkElevated,
-                border: `1px solid ${COLORS.darkBorder}`,
-                borderRadius: 10,
-                fontFamily: FONTS.mono,
-                fontSize: 20,
-                lineHeight: 1.55,
-              }}
+            <JsonBlock
+              opacity={jsonOpacity}
+              marginTop={22}
+              padding="20px 22px"
+              fontSize={20}
+              lineHeight={1.55}
             >
-              <div style={{ color: COLORS.darkSecondary }}>{"{"}</div>
-              <div style={{ paddingLeft: 24 }}>
-                <span style={{ color: COLORS.syntaxKey }}>
-                  &quot;schemaVersion&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>: </span>
-                <span style={{ color: COLORS.syntaxNumber }}>1</span>
-                <span style={{ color: COLORS.darkSecondary }}>, </span>
-                <span style={{ color: COLORS.syntaxKey }}>&quot;ok&quot;</span>
-                <span style={{ color: COLORS.darkSecondary }}>: </span>
-                <span style={{ color: COLORS.emeraldBright, fontWeight: 700 }}>
-                  true
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>, </span>
-                <span style={{ color: COLORS.syntaxKey }}>
-                  &quot;method&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>: </span>
-                <span style={{ color: COLORS.syntaxString }}>
-                  &quot;textDocument/references&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>,</span>
-              </div>
-              <div style={{ paddingLeft: 24 }}>
-                <span style={{ color: COLORS.syntaxKey }}>&quot;page&quot;</span>
-                <span style={{ color: COLORS.darkSecondary }}>: {"{ "}</span>
-                <span style={{ color: COLORS.syntaxKey }}>
-                  &quot;returned&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>: </span>
-                <span style={{ color: COLORS.emeraldBright, fontWeight: 700 }}>
-                  5
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>, </span>
-                <span style={{ color: COLORS.syntaxKey }}>
-                  &quot;complete&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>: </span>
-                <span style={{ color: COLORS.emeraldBright }}>true</span>
-                <span style={{ color: COLORS.darkSecondary }}>{" },"}</span>
-              </div>
-              <div style={{ paddingLeft: 24 }}>
-                <span style={{ color: COLORS.syntaxKey }}>
-                  &quot;result&quot;
-                </span>
-                <span style={{ color: COLORS.darkSecondary }}>: [</span>
-              </div>
+              <JsonLines lines={QUERY_JSON_HEADER_LINES} />
 
               <div
                 style={{
@@ -328,11 +300,8 @@ export const Scene2WarmQuery: React.FC = () => {
                 })}
               </div>
 
-              <div style={{ paddingLeft: 24, color: COLORS.darkSecondary }}>
-                ]
-              </div>
-              <div style={{ color: COLORS.darkSecondary }}>{"}"}</div>
-            </div>
+              <JsonLines lines={QUERY_JSON_FOOTER_LINES} />
+            </JsonBlock>
           </TerminalWindow>
         </AnimatedEntrance>
 

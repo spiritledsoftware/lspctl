@@ -6,6 +6,7 @@ import {
   staticFile,
   useCurrentFrame,
 } from "remotion";
+import { jsonLine, JsonBlock, type JsonLine } from "../components/JsonBlock";
 import {
   AnimatedEntrance,
   PrismStripe,
@@ -36,6 +37,18 @@ const PILLAR_CARDS = [
     detail: "Committed .lspctl.toml configs require explicit per-workspace approval.",
   },
 ] as const;
+
+const SKILL_OUTPUT_JSON_LINES: readonly JsonLine[] = [
+  jsonLine(0, "{"),
+  jsonLine(24, '"ok": true, "result": {', { true: { bold: true } }),
+  jsonLine(
+    48,
+    '"resolvedPath": ".agent/skills/lspctl", "skillVersion": "0.1.3", "outcome": "installed"',
+    { '"installed"': { color: COLORS.emeraldBright } },
+  ),
+  jsonLine(24, "}"),
+  jsonLine(0, "}"),
+];
 
 export const Scene5InstallOutro: React.FC = () => {
   const frame = useCurrentFrame();
@@ -158,63 +171,15 @@ export const Scene5InstallOutro: React.FC = () => {
                 fontSize={25}
               />
 
-              <div
-                style={{
-                  opacity: skillOutputOpacity,
-                  marginTop: 6,
-                  padding: "18px 22px",
-                  backgroundColor: COLORS.darkElevated,
-                  border: `1px solid ${COLORS.emeraldBorder}`,
-                  borderRadius: 10,
-                  fontFamily: FONTS.mono,
-                  fontSize: 20,
-                  lineHeight: 1.6,
-                  color: COLORS.darkInk,
-                }}
-              >
-                <div style={{ color: COLORS.darkSecondary }}>{"{"}</div>
-                <div style={{ paddingLeft: 24 }}>
-                  <span style={{ color: COLORS.syntaxKey }}>&quot;ok&quot;</span>
-                  <span style={{ color: COLORS.darkSecondary }}>: </span>
-                  <span style={{ color: COLORS.emeraldBright, fontWeight: 700 }}>
-                    true
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>, </span>
-                  <span style={{ color: COLORS.syntaxKey }}>
-                    &quot;result&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>: {"{"}</span>
-                </div>
-                <div style={{ paddingLeft: 48 }}>
-                  <span style={{ color: COLORS.syntaxKey }}>
-                    &quot;resolvedPath&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>: </span>
-                  <span style={{ color: COLORS.syntaxString }}>
-                    &quot;.agent/skills/lspctl&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>, </span>
-                  <span style={{ color: COLORS.syntaxKey }}>
-                    &quot;skillVersion&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>: </span>
-                  <span style={{ color: COLORS.syntaxString }}>
-                    &quot;0.1.3&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>, </span>
-                  <span style={{ color: COLORS.syntaxKey }}>
-                    &quot;outcome&quot;
-                  </span>
-                  <span style={{ color: COLORS.darkSecondary }}>: </span>
-                  <span style={{ color: COLORS.emeraldBright }}>
-                    &quot;installed&quot;
-                  </span>
-                </div>
-                <div style={{ paddingLeft: 24, color: COLORS.darkSecondary }}>
-                  {"}"}
-                </div>
-                <div style={{ color: COLORS.darkSecondary }}>{"}"}</div>
-              </div>
+              <JsonBlock
+                opacity={skillOutputOpacity}
+                marginTop={6}
+                padding="18px 22px"
+                fontSize={20}
+                lineHeight={1.6}
+                borderColor={COLORS.emeraldBorder}
+                lines={SKILL_OUTPUT_JSON_LINES}
+              />
             </div>
           </TerminalWindow>
         </AnimatedEntrance>
