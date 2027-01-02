@@ -33,7 +33,7 @@ Build the declaration from the schema rather than copying a server-specific temp
 - an executable as either a bare `PATH` name or a path containing a separator;
 - separate arguments, with no shell command string;
 - an optional working directory and environment overrides;
-- optional initialization options, Workspace configuration settings, and request timeout;
+- optional initialization options and Workspace configuration settings. User configuration also accepts the user-only server fields `request_timeout` and `published_diagnostics_wait` (and `--request-timeout` is an invocation flag), while project `.lspctl.toml` rejects both as unknown fields;
 - routes by exact language ID or file-extension suffix, plus an optional default for Workspace-wide Queries.
 
 `lspctl` performs no shell, environment-variable, or home-directory expansion. A path containing a separator resolves relative to the file that declared it. A bare name uses the owner's `PATH` and normal Windows executable resolution. The working directory defaults to the Workspace root.

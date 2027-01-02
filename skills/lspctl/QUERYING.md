@@ -9,8 +9,8 @@ Choose the named Query whose schema names the LSP method you need. Named Queries
 Examples of the shape, subject to the installed schema:
 
 ```sh
-lspctl definition --workspace /work/repo --server rust --file src/lib.rs --line 12 --column 8
-lspctl references --workspace /work/repo --server rust --file src/lib.rs --line 12 --column 8 --include-declaration false
+lspctl definition --workspace /work/repo --server rust --file /work/repo/src/lib.rs --line 12 --column 8
+lspctl references --workspace /work/repo --server rust --file /work/repo/src/lib.rs --line 12 --column 8 --include-declaration false
 ```
 
 Named source inputs use native file paths and zero-based `line` and `column`. The input column counts Unicode scalar values. Returned LSP positions retain the negotiated encoding named by `context.resultPositionEncoding`.
@@ -46,12 +46,12 @@ Inspect `diagnostics.source`, `fresh`, `complete`, and `workspaceComplete`. An e
 Use `lspctl raw` only when the required LSP method has no named wrapper. Supply the exact method and exact JSON params defined by LSP or the server extension.
 
 ```sh
-lspctl raw --workspace /work/repo --server rust --method textDocument/typeDefinition --params-file params.json --sync-file src/lib.rs
+lspctl raw --workspace /work/repo --server rust --method textDocument/typeDefinition --params-file params.json --sync-file /work/repo/src/lib.rs
 ```
 
 Raw mode performs no coordinate conversion, URI normalization, cardinality normalization, paging, or named-operation capability gate. `--sync-file` synchronizes a native file path before dispatch but does not transform params. Omitting params differs from sending JSON `null`. Lifecycle methods remain unavailable.
 
-Treat `result` as exact server JSON. The outer envelope still supplies delivery, synchronization snapshots, post-response staleness, warnings, position encoding, and an optional trace. Do not use raw to bypass the safer wrapper for a named Query.
+Treat `result` as exact server JSON. The outer success envelope supplies synchronization snapshots, post-response staleness, warnings, position encoding, and an optional trace, while failure envelopes supply `error.delivery`. Do not use raw to bypass the safer wrapper for a named Query.
 
 ## Trace one Query
 

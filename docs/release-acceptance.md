@@ -1,7 +1,8 @@
 # Release acceptance
 
-The CI matrix runs current stable on Ubuntu, macOS (Blacksmith Apple Silicon
-`blacksmith-6vcpu-macos-latest` runners, gated behind `core` and limited to
+The CI matrix runs current stable on Ubuntu, macOS (GitHub-hosted `macos-15` by
+default, switching to Blacksmith Apple Silicon `blacksmith-6vcpu-macos-latest`
+only for PRs labeled `blacksmith`, still gated behind `core` and limited to
 non-draft, non-bot Rust/release-surface PRs and manual dispatch), and Windows,
 plus Rust 1.89 MSRV tests on Ubuntu. Ubuntu and Windows stable cells run Clippy
 with warnings denied, tests with `--features fake-server`, and release archive
@@ -21,9 +22,11 @@ infrastructure failure and must retain both attempts.
 `scripts/release/package.py` builds a target-native release binary and invokes
 `build_archive.py`. The latter emits a deterministic target-named `.tar.gz`
 or `.zip`, its SHA-256 sidecar, and a payload manifest. Archives contain the
-binary, README, both licenses, `skills/lspctl/`, and a manifest with the release
-version, target, source commit, Rust version, skill digest, and per-file
-checksums. The script rejects missing or symlinked skill payloads.
+binary, README, both licenses, `reference-servers.json`, `skills/lspctl/`, and
+a manifest with `formatVersion`, `name`, the release version, target, source
+commit, Rust version, `skillDigest`, `referenceServers`, and per-file paths,
+byte counts, and SHA-256 checksums. The script rejects missing or symlinked
+skill payloads.
 
 `build_skill_archive.py` creates a separate versioned companion-skill ZIP with
 a checksum and skill/schema digests derived from the verified

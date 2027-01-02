@@ -138,7 +138,7 @@ Install the bundled workflow guidance so coding agents use `lspctl` directly:
 lspctl skill install
 ```
 
-This writes `.agent/skills/lspctl` in the current repository. Use
+This writes `./.agent/skills/lspctl` in the current working directory. Use
 `lspctl skill install --global` to install it under your home directory
 instead. Existing unmanaged files are not replaced without `--replace`.
 

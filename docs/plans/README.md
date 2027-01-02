@@ -2,7 +2,7 @@
 
 Generated on **2026-09-05**, against commit **`5268c6a`**, for the explicitly selected audit findings **1–14**. The numbered filenames preserve the audit finding IDs; the table below gives the recommended execution order. Plans live here at the maintainer's request, rather than the improve skill's default root directory.
 
-**These are handoffs, not implemented fixes.** Each plan is self-contained: current code evidence, design constraints, scoped steps, named regression tests, verification gates, and STOP conditions. Read the entire selected plan before execution. Do not execute the whole backlog automatically.
+**All 14 numbered audit plans (`001`–`014`) have been implemented.** Each plan remains a self-contained record of its original handoff: current code evidence, design constraints, scoped steps, named regression tests, verification gates, and STOP conditions. Read the entire selected plan before relying on its evidence.
 
 The existing [README agent demo plan](readme-agent-demo.md) is unrelated and preserved unchanged.
 
@@ -71,7 +71,7 @@ No native Windows/macOS runs, real-server matrix, soak benchmarks, or release pu
 
 ## Implementation boundaries
 
-- The current change creates planning documents only; source, tests, dependencies, contract assets, and the existing demo plan are unchanged.
+- Commit `d33e9f0` added these 14 planning documents alongside plan `001`'s implementation (`src/skill_install.rs`, `tests/skill_install.rs`) while leaving dependencies, contract assets, and the existing demo plan unchanged; subsequent commits landed plans `002`–`014`.
 - Future executors may modify only their plan's implementation scope, plus their own status/evidence and corresponding index row. Record pre-existing work and leave it untouched.
 - Use the operator-provided branch/worktree. Create a branch, commit, push, or open a PR only with separate authorization. The default handoff is an uncommitted reviewed diff.
 - Preserve the domain terms **Owner**, **Query**, **Document**, **Preview**, **Application**, **Recovery**, and **Receipt**. Honor the ADR decisions quoted in each plan.

@@ -34,10 +34,10 @@ Application revalidates the Preview's Workspace, server identity, authorization,
 
 If explicit invocation launch fields created the Preview, repeat those exact fields on `apply` as authorization evidence. They do not select or launch a server during the filesystem-local Application.
 
-- On `applied` or `already_applied`, retain the Receipt ID and report the filesystem and session-synchronization outcome.
-- On `stale`, discard or retain the old Preview for inspection, then rerun the originating Query to obtain a new proposal. Never force it through.
-- On `rolled_back`, report that no proposed final state was committed and retain the Receipt.
-- On `recovery_required`, stop all further Applications in that Workspace.
+- On `outcome: "applied"` or `outcome: "already_applied"`, retain the Receipt ID and report the filesystem and session-synchronization outcome.
+- On `error.code: "preview_stale"`, discard or retain the old Preview for inspection, then rerun the originating Query to obtain a new proposal. Never force it through.
+- On `error.code: "rolled_back"`, report that no proposed final state was committed and retain the Receipt.
+- On `error.code: "recovery_required"`, stop all further Applications in that Workspace.
 
 Preview creation alone is a valid stopping point when the human asked only to inspect a Mutation. Otherwise the workflow is complete after a successful Receipt or a reported structured failure.
 
