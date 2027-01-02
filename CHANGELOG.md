@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.7](https://github.com/spiritledsoftware/lspctl/compare/v0.1.6...v0.1.7) (2027-01-02)
+
+
+### Bug Fixes
+
+* guard $/progress token matching and fix runtime, mutation, config, and release bugs ([#119](https://github.com/spiritledsoftware/lspctl/issues/119)) ([4efe5e5](https://github.com/spiritledsoftware/lspctl/commit/4efe5e57406f0ef179eec43b73c37a0c3580e393))
+
+
+### Performance
+
+* **planner:** poc — evaluate line-index on WorkspaceEditPlanner [ADOPT] ([#125](https://github.com/spiritledsoftware/lspctl/issues/125)) ([6ff3d21](https://github.com/spiritledsoftware/lspctl/commit/6ff3d217846efe2c57fc1a20bcdeb94893dd4363))
+
+
+### Documentation
+
+* fix verified documentation drift across live docs ([#111](https://github.com/spiritledsoftware/lspctl/issues/111)) ([0ca9ab9](https://github.com/spiritledsoftware/lspctl/commit/0ca9ab94384af60caf995ebedfa11a0c8466c876))
+* tighten AGENTS.md CLI contract pointers ([#122](https://github.com/spiritledsoftware/lspctl/issues/122)) ([39f6850](https://github.com/spiritledsoftware/lspctl/commit/39f68504a9a93539ee7ddbb2f88909b4b59b330f))
+
 ## [0.1.6](https://github.com/spiritledsoftware/lspctl/compare/v0.1.5...v0.1.6) (2026-12-26)
 
 
