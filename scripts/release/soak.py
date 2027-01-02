@@ -50,18 +50,24 @@ def command(binary: Path, env: dict[str, str], *arguments: str) -> tuple[dict[st
 
 
 def unix_descendants(pid: int) -> list[int]:
-    if platform.system() == "Linux":
-        found: list[int] = []
-        pending = [pid]
-        while pending:
-            parent = pending.pop()
+    found: list[int] = []
+    seen = {pid}
+    pending = [pid]
+    is_linux = platform.system() == "Linux"
+    while pending:
+        parent = pending.pop()
+        if is_linux:
             path = Path(f"/proc/{parent}/task/{parent}/children")
             children = [int(value) for value in path.read_text().split()] if path.exists() else []
-            found.extend(children)
-            pending.extend(children)
-        return found
-    output = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
-    return [int(value) for value in output.stdout.split()]
+        else:
+            output = subprocess.run(["pgrep", "-P", str(parent)], capture_output=True, text=True)
+            children = [int(value) for value in output.stdout.split()]
+        for child in children:
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                pending.append(child)
+    return found
 
 
 def windows_descendants(pid: int) -> list[int]:

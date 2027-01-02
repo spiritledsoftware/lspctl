@@ -150,9 +150,11 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--format", choices=("auto", "tar.gz", "zip"), default="auto")
     arguments = parser.parse_args()
+    if arguments.binary.is_symlink() or not arguments.binary.is_file():
+        raise SystemExit(f"binary is missing or unsafe: {arguments.binary}")
+    if arguments.skill_dir.is_symlink() or not arguments.skill_dir.is_dir():
+        raise SystemExit(f"skill directory is missing or unsafe: {arguments.skill_dir}")
     binary = arguments.binary.resolve()
-    if not binary.is_file() or binary.is_symlink():
-        raise SystemExit(f"binary is missing or unsafe: {binary}")
     kind = "zip" if arguments.format == "zip" or (arguments.format == "auto" and "windows" in arguments.target) else "tar.gz"
     entries, skill = archive_entries(binary, arguments.skill_dir.resolve())
     manifest = archive_manifest(entries, arguments.version, arguments.target, arguments.commit, arguments.rust_version, skill)

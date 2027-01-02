@@ -271,35 +271,40 @@ pub(crate) fn load_configuration(
     }
 
     let user_directory = user_path.parent().unwrap().to_path_buf();
-    let servers = merge_servers(user.as_ref(), project.as_ref(), &user_directory, &workspace)
-        .map_err(|failure| {
-            ensure_configuration_path(
-                failure,
-                project.as_ref().map_or(&user_path, |_| &project_path),
-            )
-        })?;
-    let routes = project
-        .as_ref()
-        .and_then(|config| config.routes.clone())
-        .or_else(|| user.as_ref().and_then(|config| config.routes.clone()))
-        .unwrap_or_default();
-    validate_routes(
-        &routes,
-        &servers,
-        project.as_ref().map_or(&user_path, |_| &project_path),
+    let servers = merge_servers(
+        user.as_ref(),
+        project.as_ref(),
+        &user_path,
+        &project_path,
+        &user_directory,
+        &workspace,
     )?;
-    let default_server = project
+    let (routes, routes_path) = match project.as_ref().and_then(|config| config.routes.clone()) {
+        Some(routes) => (routes, &project_path),
+        None => (
+            user.as_ref()
+                .and_then(|config| config.routes.clone())
+                .unwrap_or_default(),
+            &user_path,
+        ),
+    };
+    validate_routes(&routes, &servers, routes_path)?;
+    let (default_server, default_server_path) = match project
         .as_ref()
         .and_then(|config| config.default_server.clone())
-        .or_else(|| {
+    {
+        Some(server) => (Some(server), &project_path),
+        None => (
             user.as_ref()
-                .and_then(|config| config.default_server.clone())
-        });
+                .and_then(|config| config.default_server.clone()),
+            &user_path,
+        ),
+    };
     if let Some(server) = &default_server
         && !servers.contains_key(server)
     {
         return Err(configuration_failure(
-            project.as_ref().map_or(&user_path, |_| &project_path),
+            default_server_path,
             "missing_server_reference",
             "default_server references an unknown server",
             Some("default_server"),
@@ -666,6 +671,8 @@ pub(crate) fn resolved_user_state_directory() -> Option<PathBuf> {
 fn merge_servers(
     user: Option<&UserConfigFile>,
     project: Option<&ProjectConfigFile>,
+    user_path: &Path,
+    project_path: &Path,
     user_directory: &Path,
     workspace: &Path,
 ) -> Result<BTreeMap<String, EffectiveServer>, ContractFailure> {
@@ -686,11 +693,13 @@ fn merge_servers(
         let published_diagnostics_wait = user_server
             .and_then(|server| server.published_diagnostics_wait.clone())
             .unwrap_or_else(|| DEFAULT_PUBLISHED_DIAGNOSTICS_WAIT.to_owned());
-        validate_duration(&request_timeout, "servers.request_timeout")?;
+        validate_duration(&request_timeout, "servers.request_timeout")
+            .map_err(|failure| ensure_configuration_path(failure, user_path))?;
         validate_duration(
             &published_diagnostics_wait,
             "servers.published_diagnostics_wait",
-        )?;
+        )
+        .map_err(|failure| ensure_configuration_path(failure, user_path))?;
 
         let executable = sourced_field(
             user_server.and_then(|server| server.executable.clone()),
@@ -739,11 +748,13 @@ fn merge_servers(
             user_server
                 .and_then(|server| server.initialization_options.as_ref())
                 .map(toml_to_json)
-                .transpose()?,
+                .transpose()
+                .map_err(|failure| ensure_configuration_path(failure, user_path))?,
             project_server
                 .and_then(|server| server.initialization_options.as_ref())
                 .map(toml_to_json)
-                .transpose()?,
+                .transpose()
+                .map_err(|failure| ensure_configuration_path(failure, project_path))?,
             user_directory,
             workspace,
         );
@@ -751,11 +762,13 @@ fn merge_servers(
             user_server
                 .and_then(|server| server.settings.as_ref())
                 .map(table_to_json)
-                .transpose()?,
+                .transpose()
+                .map_err(|failure| ensure_configuration_path(failure, user_path))?,
             project_server
                 .and_then(|server| server.settings.as_ref())
                 .map(table_to_json)
-                .transpose()?,
+                .transpose()
+                .map_err(|failure| ensure_configuration_path(failure, project_path))?,
             user_directory,
             workspace,
         )

@@ -636,6 +636,9 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                         }
                         thread::sleep(Duration::from_millis(2));
                     }
+                    if message.pointer("/params/exitAfterRelease") == Some(&json!(true)) {
+                        return ExitCode::from(1);
+                    }
                 } else {
                     let sleep_ms = message
                         .pointer("/params/sleepMs")
@@ -645,6 +648,27 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     thread::sleep(Duration::from_millis(sleep_ms));
                 }
                 if result(&mut output, &message, json!({"fixture": true}), scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
+            Some("test/tokenless-progress") => {
+                if write_frame(
+                    &mut output,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": {
+                            "value": {
+                                "kind": "report",
+                                "message": "x".repeat(128)
+                            }
+                        }
+                    }),
+                    scenario,
+                )
+                .is_err()
+                    || result(&mut output, &message, json!({"fixture": true}), scenario).is_err()
+                {
                     return ExitCode::from(1);
                 }
             }

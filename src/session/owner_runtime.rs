@@ -423,14 +423,17 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                             lsp.process.terminate_process_tree(Duration::ZERO).await;
                             retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
                             let result = stop_result(&bootstrap.owner_generation, true);
+                            let mut deliveries = Vec::with_capacity(2);
                             if let Some(graceful) = pending_stop.take() {
                                 let _ = graceful.response.send(OwnerResponse::success(
                                     &bootstrap.owner_generation,
                                     result.clone(),
                                 ));
+                                deliveries.push(graceful.delivered);
                             }
                             let _ = pending.response.send(OwnerResponse::success(&bootstrap.owner_generation, result));
-                            let _ = tokio_time::timeout(Duration::from_secs(1), pending.delivered).await;
+                            deliveries.push(pending.delivered);
+                            wait_for_owner_response_flushes(deliveries).await;
                             should_stop = true;
                         } else if pending_stop.is_none() {
                             pending_stop = Some(PendingOwnerStop {
@@ -672,9 +675,11 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             )
             .await;
             if let Some(pending) = pending_stop.take() {
+                retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
                 let _ = pending
                     .response
                     .send(OwnerResponse::failure(&bootstrap.owner_generation, failure));
+                wait_for_owner_response_flush(pending.delivered).await;
             }
             should_stop = true;
         }
@@ -693,7 +698,20 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         request_cancelled("owner_stopped"),
     )
     .await;
+    fail_queued_requests(
+        &bootstrap.owner_generation,
+        &mut controls_rx,
+        request_cancelled("owner_stopped"),
+    )
+    .await;
     retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
+    if let Some(pending) = pending_stop.take() {
+        let result = stop_result(&bootstrap.owner_generation, false);
+        let _ = pending
+            .response
+            .send(OwnerResponse::success(&bootstrap.owner_generation, result));
+        wait_for_owner_response_flush(pending.delivered).await;
+    }
     Ok(())
 }
 
@@ -1180,9 +1198,11 @@ impl LspRuntime {
             let method = message["method"].as_str().unwrap_or_default();
             let token = message.pointer("/params/token");
             let mut matched_partial = false;
-            if method == "$/progress" {
+            if method == "$/progress"
+                && let Some(token) = token
+            {
                 for (id, query) in active.iter_mut() {
-                    if token != query.partial_token.as_ref() {
+                    if query.partial_token.as_ref() != Some(token) {
                         continue;
                     }
                     matched_partial = true;

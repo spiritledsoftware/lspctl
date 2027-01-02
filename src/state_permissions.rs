@@ -1,12 +1,28 @@
 use std::{io, path::Path};
 
+fn ensure_not_symlink(path: &Path, kind: &str) -> io::Result<()> {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other(format!(
+            "refusing to restrict permissions on symlink {kind}"
+        )));
+    }
+    Ok(())
+}
+
 /// Makes a state directory accessible only to the current operating-system user.
 #[cfg(unix)]
 pub(crate) fn restrict_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    ensure_not_symlink(path, "directory")?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "private directory mode verification failed: symlink",
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
     if mode != 0o700 {
         return Err(io::Error::other(format!(
             "private directory mode verification failed: {mode:o}"
@@ -20,8 +36,15 @@ pub(crate) fn restrict_directory(path: &Path) -> io::Result<()> {
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    ensure_not_symlink(path, "file")?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let mode = std::fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other(
+            "private file mode verification failed: symlink",
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(io::Error::other(format!(
             "private file mode verification failed: {mode:o}"
@@ -32,11 +55,13 @@ pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn restrict_directory(path: &Path) -> io::Result<()> {
+    ensure_not_symlink(path, "directory")?;
     windows::replace_with_current_user_dacl(path, true)
 }
 
 #[cfg(windows)]
 pub(crate) fn restrict_file(path: &Path) -> io::Result<()> {
+    ensure_not_symlink(path, "file")?;
     windows::replace_with_current_user_dacl(path, false)
 }
 
@@ -258,5 +283,50 @@ mod windows {
 
     fn os_error(status: u32) -> io::Error {
         io::Error::from_raw_os_error(status as i32)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn restrict_rejects_symlinks_without_modifying_targets() {
+        let directory = TempDir::new().unwrap();
+        let target_dir = directory.path().join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let dir_link = directory.path().join("dir-link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+        let target_file = directory.path().join("target-file");
+        fs::write(&target_file, b"secret").unwrap();
+        fs::set_permissions(&target_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let file_link = directory.path().join("file-link");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+
+        assert!(restrict_directory(&dir_link).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        assert!(restrict_file(&file_link).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }

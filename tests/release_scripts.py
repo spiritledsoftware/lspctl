@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -22,6 +23,7 @@ ARCHIVE = ROOT / "scripts/release/build_archive.py"
 SKILL_ARCHIVE = ROOT / "scripts/release/build_skill_archive.py"
 VERIFY_ARCHIVE = ROOT / "scripts/release/verify_archive.py"
 FLOOR_AUDIT = ROOT / "scripts/release/audit_runtime_floor.py"
+SOAK = ROOT / "scripts/release/soak.py"
 INSTALLER = ROOT / "install.sh"
 WINDOWS_INSTALLER = ROOT / "install.ps1"
 
@@ -226,6 +228,132 @@ class ReleaseArchiveTests(unittest.TestCase):
             self.assertEqual(manifest["version"], "1.2.3")
             self.assertTrue(manifest["skillDigest"].startswith("sha256:"))
             self.assertTrue(manifest["schemaDigest"].startswith("sha256:"))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX symlink test")
+    def test_release_scripts_reject_symlink_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            binary = temporary / "lspctl"
+            binary.write_bytes(b"production binary\n")
+            binary_link = temporary / "lspctl-link"
+            binary_link.symlink_to(binary)
+            skill = temporary / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            skill_link = temporary / "skill-link"
+            skill_link.symlink_to(skill)
+            output = temporary / "out"
+
+            for command in (
+                [sys.executable, str(FLOOR_AUDIT), "--binary", str(binary_link), "--target", "x86_64-unknown-linux-gnu"],
+                [
+                    sys.executable,
+                    str(ARCHIVE),
+                    "--binary", str(binary_link),
+                    "--target", "x86_64-unknown-linux-gnu",
+                    "--version", "1.2.3",
+                    "--commit", "0123456789abcdef",
+                    "--rust-version", "rustc 1.89.0",
+                    "--skill-dir", str(skill),
+                    "--output-dir", str(output),
+                ],
+                [
+                    sys.executable,
+                    str(ARCHIVE),
+                    "--binary", str(binary),
+                    "--target", "x86_64-unknown-linux-gnu",
+                    "--version", "1.2.3",
+                    "--commit", "0123456789abcdef",
+                    "--rust-version", "rustc 1.89.0",
+                    "--skill-dir", str(skill_link),
+                    "--output-dir", str(output),
+                ],
+                [
+                    sys.executable,
+                    str(SKILL_ARCHIVE),
+                    "--version", "1.2.3",
+                    "--schema-json", str(ROOT / "assets/contract/catalog.json"),
+                    "--skill-dir", str(skill_link),
+                    "--output-dir", str(output),
+                ],
+            ):
+                result = subprocess.run(command, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, f"expected symlink rejection for {command}")
+
+    def test_verify_archive_rejects_stray_entries_outside_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary = Path(temporary)
+            binary = temporary / "lspctl"
+            binary.write_bytes(b"production binary\n")
+            skill = temporary / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# lspctl\n", encoding="utf-8")
+            output = temporary / "out"
+            target = "x86_64-unknown-linux-gnu"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(ARCHIVE),
+                    "--binary", str(binary),
+                    "--target", target,
+                    "--version", "1.2.3",
+                    "--commit", "0123456789abcdef",
+                    "--rust-version", "rustc 1.89.0",
+                    "--skill-dir", str(skill),
+                    "--output-dir", str(output),
+                ],
+                check=True,
+            )
+            original = output / f"lspctl-v1.2.3-{target}.tar.gz"
+            tampered = temporary / original.name
+            with tarfile.open(original, "r:gz") as source, tarfile.open(tampered, "w:gz") as destination:
+                for member in source.getmembers():
+                    destination.addfile(member, source.extractfile(member))
+                stray = tarfile.TarInfo("README.md")
+                payload = b"stray outside prefix\n"
+                stray.size = len(payload)
+                destination.addfile(stray, io.BytesIO(payload))
+            tampered.with_suffix(".gz.sha256").write_text(
+                f"{hashlib.sha256(tampered.read_bytes()).hexdigest()}  {tampered.name}\n",
+                encoding="ascii",
+            )
+            result = subprocess.run(
+                [sys.executable, str(VERIFY_ARCHIVE), str(tampered), "--target", target, "--version", "1.2.3"],
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("outside", result.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "Unix descendant traversal test")
+    def test_soak_unix_descendants_traverses_grandchildren(self) -> None:
+        soak = load_script(SOAK)
+        child_script = (
+            "import subprocess, sys, time; "
+            "grandchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(grandchild.pid, flush=True); "
+            "time.sleep(30)"
+        )
+        grandchild_pid: int | None = None
+        with subprocess.Popen(
+            [sys.executable, "-c", child_script],
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as child:
+            try:
+                assert child.stdout is not None
+                grandchild_pid = int(child.stdout.readline().strip())
+                descendants = soak.unix_descendants(os.getpid())
+                self.assertIn(child.pid, descendants)
+                self.assertIn(grandchild_pid, descendants)
+            finally:
+                if grandchild_pid is not None:
+                    try:
+                        os.kill(grandchild_pid, 9)
+                    except ProcessLookupError:
+                        pass
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

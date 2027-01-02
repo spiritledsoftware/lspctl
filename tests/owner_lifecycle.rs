@@ -15,6 +15,7 @@ use tempfile::TempDir;
 struct Fixture {
     _root: TempDir,
     workspace: PathBuf,
+    user_config: PathBuf,
     environment: Vec<(String, PathBuf)>,
 }
 
@@ -76,7 +77,7 @@ impl Fixture {
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         let arguments = serde_json::to_string(arguments).unwrap();
         fs::write(
-            config,
+            &config,
             format!(
                 "version = 1\ndefault_server = \"fake\"\nroutes = [{{ server = \"fake\", language_id = \"rust\", extensions = [\".rs\"] }}]\n[servers.fake]\nexecutable = {:?}\nargs = {}\n{configuration}",
                 env!("CARGO_BIN_EXE_lspctl-fake-server"), arguments
@@ -86,6 +87,7 @@ impl Fixture {
         Self {
             _root: root,
             workspace,
+            user_config: config,
             environment,
         }
     }
@@ -1808,4 +1810,122 @@ fn owner_starts_reuses_dispatches_and_stops_without_leaking_output() {
 
     let listed = fixture.command(&["session", "list", "--workspace", workspace]);
     assert_eq!(listed["result"], json!([]));
+}
+
+#[test]
+fn tokenless_progress_notification_does_not_attach_to_active_query() {
+    let fixture = Fixture::with_configuration(&[], "[protocol]\nmax_partial_result_bytes = 32\n");
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let workspace = fixture.workspace.to_str().unwrap();
+
+    let response = fixture.command(&[
+        "raw",
+        "--workspace",
+        workspace,
+        "--server",
+        "fake",
+        "--method",
+        "test/tokenless-progress",
+    ]);
+    assert_eq!(response["result"], json!({"fixture": true}));
+}
+
+#[test]
+fn graceful_stop_replies_cleanly_when_server_exits_during_active_query() {
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    fixture.command(&[
+        "raw",
+        "--workspace",
+        workspace,
+        "--server",
+        "fake",
+        "--method",
+        "fixture/start",
+    ]);
+
+    let marker = fixture.workspace.join("exit-stop-started");
+    let release = fixture.workspace.join("exit-stop-release");
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| {
+            fixture.output(&[
+                "raw",
+                "--workspace",
+                workspace,
+                "--server",
+                "fake",
+                "--method",
+                "test/await-file-change",
+                "--params-json",
+                &json!({
+                    "marker": marker,
+                    "releaseMarker": release,
+                    "exitAfterRelease": true
+                })
+                .to_string(),
+            ])
+        });
+        let marker_deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < marker_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(marker.exists());
+
+        let stop = scope.spawn(|| fixture.stop(workspace));
+        let state_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = fixture.command(&[
+                "session",
+                "status",
+                "--workspace",
+                workspace,
+                "--server",
+                "fake",
+            ]);
+            if status["result"]["state"] == "draining" {
+                break;
+            }
+            assert!(Instant::now() < state_deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        fs::write(&release, b"exit\n").unwrap();
+
+        let active_output = active.join().unwrap();
+        assert_eq!(active_output.status.code(), Some(5));
+        let active_failure: Value = serde_json::from_slice(&active_output.stdout).unwrap();
+        assert_eq!(active_failure["error"]["code"], "server_exited");
+
+        let stopped = stop.join().unwrap();
+        assert_eq!(stopped["result"]["outcome"], "stopped");
+    });
+}
+
+#[test]
+fn user_configuration_errors_attribute_to_user_config_when_project_config_exists() {
+    let fixture = Fixture::new();
+    let workspace = fixture.workspace.to_str().unwrap();
+    let project_config = fixture.workspace.join(".lspctl.toml");
+    fs::write(
+        &project_config,
+        "version = 1\n[servers.project]\nexecutable = \"project-lsp\"\n",
+    )
+    .unwrap();
+
+    for invalid_user_config in [
+        "version = 1\ndefault_server = \"missing\"\n",
+        "version = 1\nroutes = [{ server = \"missing\", language_id = \"rust\", extensions = [\".rs\"] }]\n",
+        "version = 1\n[session]\nrequest_timeout = \"bad\"\n",
+    ] {
+        fs::write(&fixture.user_config, invalid_user_config).unwrap();
+        let output = fixture.output(&["trust", "status", "--workspace", workspace]);
+        assert_eq!(output.status.code(), Some(3));
+        let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(failure["error"]["code"], "invalid_configuration");
+        assert_eq!(
+            failure["error"]["data"]["path"],
+            json!(fixture.user_config),
+            "expected user config attribution for: {invalid_user_config}"
+        );
+    }
 }

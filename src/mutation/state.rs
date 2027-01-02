@@ -257,14 +257,19 @@ impl MutationStateStore {
         Ok(stored)
     }
 
-    pub(crate) fn read_preview(&self, preview_id: &str) -> Result<StoredPreview, ContractFailure> {
+    fn read_stored_preview(&self, preview_id: &str) -> Result<StoredPreview, ContractFailure> {
         let path = self.preview_path(preview_id);
         let preview: StoredPreview = read_record(&path, "preview", preview_id)?;
         validate_record_version(preview.format_version, "preview", &path)?;
+        Ok(preview)
+    }
+
+    pub(crate) fn read_preview(&self, preview_id: &str) -> Result<StoredPreview, ContractFailure> {
+        let preview = self.read_stored_preview(preview_id)?;
         if preview.expires_unix_seconds <= OffsetDateTime::now_utc().unix_timestamp()
             && !preview.preview.reserved
         {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(self.preview_path(preview_id));
             return Err(preview_unknown(preview_id, "inspect"));
         }
         Ok(preview)
@@ -306,7 +311,7 @@ impl MutationStateStore {
         if let Err(failure) = write(&preview) {
             // This invocation saw an unreserved record under the Application lock;
             // no journal can own its reservation yet, even if the write committed.
-            self.release_preview(&mut preview)?;
+            let _ = self.release_preview(&mut preview);
             return Err(failure);
         }
         Ok(preview)
@@ -618,16 +623,17 @@ impl MutationStateStore {
         let mut problems = Vec::new();
         for id in requested_ids {
             let path = if id.starts_with("prv_") && self.preview_path(id).exists() {
-                match self.read_preview(id) {
+                match self.read_stored_preview(id) {
                     Ok(record) if record.preview.reserved => {
                         problems.push(json!({"id": id, "code": "protected", "message": "A reserved Preview is protected."}));
                         continue;
                     }
                     Ok(_) => self.preview_path(id),
-                    Err(_) => {
+                    Err(failure) if failure.code == "preview_unknown" => {
                         problems.push(json!({"id": id, "code": "unknown", "message": "The state identifier is unknown."}));
                         continue;
                     }
+                    Err(failure) => return Err(failure),
                 }
             } else if id.starts_with("prv_") || id.starts_with("rcp_") {
                 let Some(_) = receipts
@@ -1159,5 +1165,72 @@ mod tests {
         assert_eq!(failure.code, "state_prune_rejected");
         assert_eq!(failure.data["problems"][0]["code"], "protected");
         assert!(store.read_receipt(&original_id).is_ok());
+    }
+
+    fn fixture_preview(id: String, expires_unix_seconds: i64) -> StoredPreview {
+        let mut stored: StoredPreview = serde_json::from_str(include_str!(
+            "../../tests/fixtures/stored-state/v1/preview.json"
+        ))
+        .unwrap();
+        stored.expires_unix_seconds = expires_unix_seconds;
+        stored.preview.preview_id = id;
+        stored.preview.reserved = false;
+        stored
+    }
+
+    #[test]
+    fn reserve_preview_preserves_original_write_failure_when_release_fails() {
+        let directory = TempDir::new().unwrap();
+        let store = MutationStateStore::open_at(directory.path().join("state")).unwrap();
+        let id = format!("prv_{}", "4".repeat(32));
+        let stored = fixture_preview(
+            id.clone(),
+            OffsetDateTime::now_utc().unix_timestamp() + 3600,
+        );
+        store.write_preview(&stored).unwrap();
+
+        let original_failure = ContractFailure {
+            exit_code: 4,
+            category: "unavailable",
+            code: "state_unavailable",
+            message: "original write failure".to_owned(),
+            stage: "persist",
+            delivery: "not_applicable",
+            retry: "after_change",
+            data: json!({"origin": "write"}),
+        };
+        let failure = store
+            .reserve_preview_with_writer(&id, |_preview| {
+                fs::remove_dir_all(store.root.join("previews")).unwrap();
+                Err(original_failure)
+            })
+            .unwrap_err();
+        assert_eq!(failure.message, "original write failure");
+        assert_eq!(failure.data["origin"], "write");
+    }
+
+    #[test]
+    fn prune_state_removes_expired_unreserved_preview_cleanly() {
+        let directory = TempDir::new().unwrap();
+        let store = MutationStateStore::open_at(directory.path().join("state")).unwrap();
+        let expired_id = format!("prv_{}", "5".repeat(32));
+        let missing_id = format!("prv_{}", "6".repeat(32));
+        let stored = fixture_preview(expired_id.clone(), 1);
+        store.write_preview(&stored).unwrap();
+
+        // A rejected multi-id prune must not prematurely delete the expired preview.
+        let rejected = store
+            .prune_state(&[expired_id.clone(), missing_id])
+            .unwrap_err();
+        assert_eq!(rejected.code, "state_prune_rejected");
+        assert_eq!(rejected.data["problems"].as_array().unwrap().len(), 1);
+        assert!(store.preview_path(&expired_id).exists());
+
+        // Pruning the expired unreserved preview by ID removes it and reports it pruned.
+        let pruned = store
+            .prune_state(std::slice::from_ref(&expired_id))
+            .unwrap();
+        assert_eq!(pruned, vec![expired_id.clone()]);
+        assert!(!store.preview_path(&expired_id).exists());
     }
 }
