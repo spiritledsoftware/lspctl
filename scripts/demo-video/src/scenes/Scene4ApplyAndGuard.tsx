@@ -1,5 +1,6 @@
 import React from "react";
 import { AbsoluteFill, interpolate, useCurrentFrame } from "remotion";
+import { jsonLine, JsonBlock, type JsonLine } from "../components/JsonBlock";
 import {
   AnimatedEntrance,
   PipelineStepper,
@@ -15,6 +16,46 @@ const CHECK_ITEMS = [
   "Workspace-confined filesystem edits",
   "Durable Receipt stored on disk",
 ] as const;
+
+const APPLY_JSON_LINES: readonly JsonLine[] = [
+  jsonLine(0, "{"),
+  jsonLine(22, '"ok": true, "outcome": "applied",', {
+    true: { bold: true },
+    '"applied"': { color: COLORS.emeraldBright, bold: true },
+  }),
+  jsonLine(22, '"result": {'),
+  jsonLine(44, '"receiptId": "prv_6fd7e71aa29bec3c...",'),
+  jsonLine(44, '"filesystemState": "changed",', {
+    '"changed"': { color: COLORS.emeraldBright },
+  }),
+  jsonLine(44, '"sessionSynchronized": true'),
+  jsonLine(22, "}"),
+  jsonLine(0, "}"),
+];
+
+const STALE_JSON_LINES: readonly JsonLine[] = [
+  jsonLine(0, "{"),
+  jsonLine(22, '"ok": false,', {
+    false: { color: COLORS.vermilionBright, bold: true },
+  }),
+  jsonLine(22, '"error": {'),
+  jsonLine(44, '"code": "preview_stale",', {
+    '"preview_stale"': { color: COLORS.vermilionBright, bold: true },
+  }),
+  jsonLine(44, '"retry": "after_change",', {
+    '"after_change"': { color: COLORS.ochreBright },
+  }),
+  jsonLine(44, '"data": {'),
+  jsonLine(66, '"reasons": [{'),
+  jsonLine(88, '"code": "resource_content",'),
+  jsonLine(88, '"path": "tokio/src/sync/mpsc/bounded.rs"', {
+    '"tokio/src/sync/mpsc/bounded.rs"': { color: COLORS.darkInk },
+  }),
+  jsonLine(66, "}]"),
+  jsonLine(44, "}"),
+  jsonLine(22, "}"),
+  jsonLine(0, "}"),
+];
 
 export const Scene4ApplyAndGuard: React.FC = () => {
   const frame = useCurrentFrame();
@@ -137,76 +178,14 @@ export const Scene4ApplyAndGuard: React.FC = () => {
                   fontSize={20}
                 />
 
-                <div
-                  style={{
-                    opacity: applyJsonOpacity,
-                    marginTop: 22,
-                    padding: "20px 22px",
-                    backgroundColor: COLORS.darkElevated,
-                    border: `1px solid ${COLORS.darkBorder}`,
-                    borderRadius: 10,
-                    fontFamily: FONTS.mono,
-                    fontSize: 19.5,
-                    lineHeight: 1.62,
-                  }}
-                >
-                  <div style={{ color: COLORS.darkSecondary }}>{"{"}</div>
-                  <div style={{ paddingLeft: 22 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;ok&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.emeraldBright, fontWeight: 700 }}>
-                      true
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>, </span>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;outcome&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.emeraldBright, fontWeight: 700 }}>
-                      &quot;applied&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 22 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;result&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: {"{"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;receiptId&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.syntaxString }}>
-                      &quot;prv_6fd7e71aa29bec3c...&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;filesystemState&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.emeraldBright }}>
-                      &quot;changed&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;sessionSynchronized&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.emeraldBright }}>true</span>
-                  </div>
-                  <div style={{ paddingLeft: 22, color: COLORS.darkSecondary }}>
-                    {"}"}
-                  </div>
-                  <div style={{ color: COLORS.darkSecondary }}>{"}"}</div>
-                </div>
+                <JsonBlock
+                  opacity={applyJsonOpacity}
+                  marginTop={22}
+                  padding="20px 22px"
+                  fontSize={19.5}
+                  lineHeight={1.62}
+                  lines={APPLY_JSON_LINES}
+                />
               </div>
 
               {/* Verified Guarantees */}
@@ -328,102 +307,15 @@ export const Scene4ApplyAndGuard: React.FC = () => {
                   fontSize={20}
                 />
 
-                <div
-                  style={{
-                    opacity: staleJsonOpacity,
-                    marginTop: 20,
-                    padding: "20px 22px",
-                    backgroundColor: COLORS.darkElevated,
-                    border: `1px solid ${COLORS.vermilionBorder}`,
-                    borderRadius: 10,
-                    fontFamily: FONTS.mono,
-                    fontSize: 19,
-                    lineHeight: 1.58,
-                  }}
-                >
-                  <div style={{ color: COLORS.darkSecondary }}>{"{"}</div>
-                  <div style={{ paddingLeft: 22 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;ok&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span
-                      style={{ color: COLORS.vermilionBright, fontWeight: 700 }}
-                    >
-                      false
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 22 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;error&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: {"{"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;code&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span
-                      style={{ color: COLORS.vermilionBright, fontWeight: 700 }}
-                    >
-                      &quot;preview_stale&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;retry&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.ochreBright }}>
-                      &quot;after_change&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 44 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;data&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: {"{"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 66 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;reasons&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: [{"{"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 88 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;code&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.syntaxString }}>
-                      &quot;resource_content&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 88 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;path&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.darkInk }}>
-                      &quot;tokio/src/sync/mpsc/bounded.rs&quot;
-                    </span>
-                  </div>
-                  <div style={{ paddingLeft: 66, color: COLORS.darkSecondary }}>
-                    {"}]"}
-                  </div>
-                  <div style={{ paddingLeft: 44, color: COLORS.darkSecondary }}>
-                    {"}"}
-                  </div>
-                  <div style={{ paddingLeft: 22, color: COLORS.darkSecondary }}>
-                    {"}"}
-                  </div>
-                  <div style={{ color: COLORS.darkSecondary }}>{"}"}</div>
-                </div>
+                <JsonBlock
+                  opacity={staleJsonOpacity}
+                  marginTop={20}
+                  padding="20px 22px"
+                  fontSize={19}
+                  lineHeight={1.58}
+                  borderColor={COLORS.vermilionBorder}
+                  lines={STALE_JSON_LINES}
+                />
               </div>
 
               <div

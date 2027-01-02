@@ -1,5 +1,6 @@
 import React from "react";
 import { AbsoluteFill, interpolate, useCurrentFrame } from "remotion";
+import { jsonLine, JsonBlock, type JsonLine } from "../components/JsonBlock";
 import {
   AnimatedEntrance,
   PipelineStepper,
@@ -43,6 +44,23 @@ const DIFF_LINES: readonly DiffLine[] = [
   { kind: "del", text: "-        self.chan.send(message);" },
   { kind: "add", text: "+        self.chan.send_value(message);" },
   { kind: "ctx", text: "         Ok(())" },
+];
+
+const PREVIEW_JSON_LINES: readonly JsonLine[] = [
+  jsonLine(0, "{"),
+  jsonLine(20, '"ok": true,'),
+  jsonLine(20, '"outcome": "previewed",', {
+    '"previewed"': { color: COLORS.ochreBright, bold: true },
+  }),
+  jsonLine(20, '"result": {'),
+  jsonLine(40, '"previewId": "prv_6fd7e71aa29bec3c...",'),
+  jsonLine(40, '"summary": { "filesChanged": 3, "textEdits": 5 },', {
+    3: { color: COLORS.darkInk, bold: true },
+    5: { color: COLORS.darkInk, bold: true },
+  }),
+  jsonLine(40, '"conflicts": [], "staleReasons": []'),
+  jsonLine(20, "}"),
+  jsonLine(0, "}"),
 ];
 
 export const Scene3PreviewDiff: React.FC = () => {
@@ -174,93 +192,14 @@ export const Scene3PreviewDiff: React.FC = () => {
                   fontSize={19}
                 />
 
-                <div
-                  style={{
-                    opacity: previewJsonOpacity,
-                    marginTop: 22,
-                    padding: "18px 20px",
-                    backgroundColor: COLORS.darkElevated,
-                    border: `1px solid ${COLORS.darkBorder}`,
-                    borderRadius: 10,
-                    fontFamily: FONTS.mono,
-                    fontSize: 19,
-                    lineHeight: 1.58,
-                  }}
-                >
-                  <div style={{ color: COLORS.darkSecondary }}>{"{"}</div>
-                  <div style={{ paddingLeft: 20 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;ok&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.emeraldBright }}>true</span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 20 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;outcome&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.ochreBright, fontWeight: 700 }}>
-                      &quot;previewed&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 20 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;result&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: {"{"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 40 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;previewId&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.syntaxString }}>
-                      &quot;prv_6fd7e71aa29bec3c...&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>,</span>
-                  </div>
-                  <div style={{ paddingLeft: 40 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;summary&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>
-                      : {"{ "}
-                    </span>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;filesChanged&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.darkInk, fontWeight: 700 }}>
-                      3
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>, </span>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;textEdits&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: </span>
-                    <span style={{ color: COLORS.darkInk, fontWeight: 700 }}>
-                      5
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>{" },"}</span>
-                  </div>
-                  <div style={{ paddingLeft: 40 }}>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;conflicts&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: [], </span>
-                    <span style={{ color: COLORS.syntaxKey }}>
-                      &quot;staleReasons&quot;
-                    </span>
-                    <span style={{ color: COLORS.darkSecondary }}>: []</span>
-                  </div>
-                  <div style={{ paddingLeft: 20, color: COLORS.darkSecondary }}>
-                    {"}"}
-                  </div>
-                  <div style={{ color: COLORS.darkSecondary }}>{"}"}</div>
-                </div>
+                <JsonBlock
+                  opacity={previewJsonOpacity}
+                  marginTop={22}
+                  padding="18px 20px"
+                  fontSize={19}
+                  lineHeight={1.58}
+                  lines={PREVIEW_JSON_LINES}
+                />
               </div>
 
               {/* Immutable Preview Callout */}
